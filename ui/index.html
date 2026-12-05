@@ -1,18 +1,38 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Quarry — Local Search Engine &amp; Index Visualizer</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
-      rel="stylesheet"
+    <title>Quarry - Rust Full-Text Search Engine &amp; WebAssembly Workbench</title>
+    <meta
+      name="description"
+      content="High-performance local document and source code search engine built from scratch in Rust with binary .qseg segments, trigram typo recovery, and Okapi BM25 ranking."
     />
+    <meta property="og:title" content="Quarry - Rust Full-Text Search Engine" />
+    <meta
+      property="og:description"
+      content="Inspect binary .qseg segments, trigram edit-distance expansion, and sub-6ms Okapi BM25 ranking directly in WebAssembly or native Windows Desktop."
+    />
+    <meta property="og:type" content="website" />
+    <script>
+      (function () {
+        try {
+          var q = new URLSearchParams(window.location.search).get("theme");
+          var saved = q === "light" || q === "dark" ? q : localStorage.getItem("quarry-theme");
+          if (saved === "light" || saved === "dark") {
+            document.documentElement.dataset.theme = saved;
+          } else if (
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: light)").matches
+          ) {
+            document.documentElement.dataset.theme = "light";
+          }
+        } catch (_err) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

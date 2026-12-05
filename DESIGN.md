@@ -1,107 +1,55 @@
 # Design System: Quarry
 
-## 1. Visual Theme & Atmosphere
+## 1. Design Read & Core Dials
 
-Quarry adopts a **Precision Instrument** aesthetic — calm, high-contrast, tactile, and stripped of decorative noise. Inspired by hardware field recorders and native developer launchers, every pixel exists to surface file paths, matched snippets, and engine telemetry at sub-second reading speed.
+Reading this as: a systems-engineering product showcase and live WebAssembly workbench for technical recruiters and developers, with a precision-instrument mineral aesthetic, leaning toward React + Tailwind v4 + Motion + Phosphor Icons over semantic CSS custom properties.
 
-- **Density:** `7 / 10` (Cockpit-Balanced — compact enough to scan 8 search hits without scrolling, spacious enough to keep highlighted text breathable)
-- **Variance:** `6 / 10` (Asymmetric Split — primary search stream paired with a collapsible diagnostic inspector rail on wide viewports)
-- **Motion:** `5 / 10` (Crisp Mechanical — weighted spring transitions under `140ms` so the launcher never feels sluggish)
-
----
-
-## 2. Color Palette & Roles
-
-Quarry uses a disciplined mineral dark palette anchored on warm obsidian surfaces and a single muted ochre accent evoking quarried stone and archival highlighter ink.
-
-- **Obsidian Canvas** (`#111214`) — Primary window and page background surface (never pure `#000000`)
-- **Slate Chamber** (`#17191D`) — Elevated search modal surface, result list container, and inspector rail
-- **Basalt Hover** (`#1F2228`) — Active/keyboard-focused result row fill and segmented tab pill background
-- **Chalk Primary** (`#F2F3F5`) — Primary document titles, query input text, and active metric readouts
-- **Ash Secondary** (`#8E939E`) — Secondary file paths, breadcrumb directories, and prose labels
-- **Graphite Muted** (`#5A5F6B`) — Keyboard shortcut hints (`Alt+Space`, `Enter`, `Esc`) and inactive states
-- **Hairline Seam** (`rgba(255, 255, 255, 0.08)`) — `1px` structural borders separating input, results, and inspector panels
-- **Quarry Ochre** (`#D99B26`) — Single brand accent (HSL `39°, 70%, 50%`, saturation `< 80%`) used for focus rings, active tab indicators, BM25 score bars, and matched snippet highlights (`rgba(217, 155, 38, 0.22)` background fill with `#F5C469` text)
-- **Diagnostic Status Tokens (Telemetry Only):**
-  - **Indexed Ok** (`#3BA576`) — Healthy segment CRC32 badge and watcher idle indicator
-  - **Skipped Amber** (`#C98A2E`) — Locked or password-protected skipped file counter
-  - **Fault Clay** (`#C9544D`) — Corrupt segment or permission fault inline notice
+- **`DESIGN_VARIANCE: 7`** - Asymmetric split hero (`7fr / 5fr`), 5-cell asymmetric architecture bento (`7+5` / `4+4+4`), asymmetric live search workbench (`1.35fr / 0.85fr`), and strict single-column collapse below `md:` / `lg:`.
+- **`MOTION_INTENSITY: 5`** - Motivated hardware-accelerated (`transform`, `opacity`) choreography via `motion/react` (`whileInView` section reveals, spring-weighted `layoutId` active tab indicator, tactile `:active` feedback), honoring `useReducedMotion()` and `@media (prefers-reduced-motion: reduce)`.
+- **`VISUAL_DENSITY: 5` (Showcase) / `7` (Workbench)** - Architectural breathing room across portfolio showcase sections paired with compact `1px` hairline density inside the live search and telemetry workbench.
 
 ---
 
-## 3. Typography Rules
+## 2. Dual-Mode Semantic Color Palette
 
-Quarry pairs a clean geometric sans-serif for natural-language snippets with a crisp engineered monospace for paths, query operators, byte offsets, and latency figures.
+Quarry locks a single accent hue (**Quarry Ochre**, saturation `< 80%`) across the entire interface and supports both **Obsidian Dark** and **Limestone Slate Light** themes without mid-page theme inversion or pure `#000000` / `#ffffff` surfaces.
 
-- **UI & Document Snippets:** `'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`
-  - Query Input: `1.125rem` (`18px`), weight `500`, letter-spacing `-0.015em`, line-height `1.35`
-  - Result Title: `0.9375rem` (`15px`), weight `500`, letter-spacing `-0.01em`
-  - Snippet Excerpt: `0.8125rem` (`13px`), weight `400`, line-height `1.55`, max-width `65ch`
-- **Paths, Operators & All Numeric Telemetry:** `'JetBrains Mono', 'Geist Mono', Consolas, monospace`
-  - Mandatory `font-variant-numeric: tabular-nums` on all latency (`us`/`ms`), BM25 scores, byte counts, page numbers, and compression ratios so live numbers never jitter horizontally.
-  - Query syntax tokens (`ext:pdf`, `path:notes`, `"exact phrase"`, `-exclude`) styled inline with subtle monospace pill tint (`rgba(217, 155, 38, 0.14)`).
-- **Strict Bans:** `Inter` is banned. All serif typefaces are banned across both the Desktop launcher and the WebAssembly playground.
+### Obsidian Dark (`[data-theme="dark"]`)
+- **Canvas** (`#111214`) - Primary page and desktop window surface
+- **Chamber** (`#17191D`) - Workbench, bento, and metric tile surface
+- **Hover** (`#21252C`) - Selected result row and active tab fill
+- **Primary Text** (`#F2F3F5`) - Headlines, query input, and active metrics (`16.0:1` contrast)
+- **Secondary Text** (`#9EA4B0`) - Body copy, snippets, and directory paths (`7.1:1` contrast)
+- **Muted Text** (`#8C93A2`) - Form labels, placeholders, helper text, and keycaps (`5.7:1` WCAG AA contrast)
+- **Quarry Ochre** (`#D99B26` fill / `#111214` CTA text / `#EBB54A` inline accent text) - Single accent across CTAs, focus rings, snippet `<mark>` highlights, and `.qseg` verification badges
 
----
-
-## 4. Component Stylings
-
-- **Launcher Command Bar:**
-  - Full-width top input header (`56px` height) separated from results by a `1px` **Hairline Seam** (`rgba(255, 255, 255, 0.08)`).
-  - Left subtle search glyph (`16px` stroke SVG, `#8E939E`); right live latency badge (`e.g., 1.8 ms · 10,000 docs` in `JetBrains Mono` `11px`).
-  - Zero outer neon glow on focus; active state indicated by a crisp `1px` **Quarry Ochre** (`#D99B26`) top accent bar.
-- **Result List Rows:**
-  - Divided by `1px` horizontal hairlines rather than bloated cards-inside-cards.
-  - Selected keyboard row (`aria-selected="true"`) uses **Basalt Hover** (`#1F2228`) with a `2px` left **Quarry Ochre** indicator bar.
-  - Each row displays: SVG file-type badge (`PDF`, `DOCX`, `RS`, `MD`), filename, truncated monospace relative path, page/line tag (`p.14` or `L42`), BM25 score pill, and a 2-line highlighted snippet.
-- **Under the Hood Index Visualizer Panel:**
-  - Structured into three clean flat sections separated by `1px` top borders:
-    1. **Pipeline Timing Bar:** Segmented horizontal bar showing proportion of `parse_us`, `lookup_us`, `scoring_us`, and `snippet_us`.
-    2. **Token & Fuzzy Inspector:** Monospace table mapping raw input terms -> normalized tokens -> trigram candidates -> Damerau-Levenshtein edit distance (`d=0`, `d=1`, `d=2`).
-    3. **BM25 Score Decomposition & Segment Health:** Per-hit breakdown (`BM25 Base + Proximity Bonus x Fuzzy Penalty = Final Score`) alongside `.qseg` segment count, `VarInt` postings size, and `CRC32` integrity status.
-- **Buttons & Keycaps:**
-  - Flat rectangular surfaces (`6px` border-radius). Tactile `translateY(1px)` press feedback on `:active`.
-  - Keyboard hints rendered as physical low-profile keycaps (`#17191D` fill, `1px` `rgba(255,255,255,0.12)` border, `11px` monospace).
-- **Loading & Indexing Progress:**
-  - Determinate `2px` linear progress bar along the bottom edge of the command bar plus skeletal row placeholders matching exact result dimensions (`72px` height). Circular spinners are banned.
-- **Empty & First-Run States:**
-  - Structured technical prompt showing clickable folder-add action (Desktop) or interactive sample query chips + drag-and-drop file zone (WebAssembly Playground).
+### Limestone Slate Light (`[data-theme="light"]`)
+- **Canvas** (`#F2F4F7`) - Cool mineral off-white page surface
+- **Chamber** (`#FAFBFC`) - Elevated panel surface with cool slate-tinted shadow
+- **Hover** (`#E2E7EF`) - Active row and interactive hover fill
+- **Primary Text** (`#13161B`) - Off-black headlines and query input (`17.6:1` contrast)
+- **Secondary Text** (`#3E4552`) - Body prose and snippets (`9.4:1` contrast)
+- **Muted Text** (`#525A6A`) - Labels, placeholders, and keycaps (`6.7:1` WCAG AA contrast)
+- **Deep Quarry Ochre** (`#7A5311` fill / `#FAFBFC` CTA text / `#744E0E` inline accent text) - Calibrated ochre maintaining `> 6.5:1` contrast on light mineral surfaces
 
 ---
 
-## 5. Layout Principles
+## 3. Typography & Icons
 
-1. **Desktop Quick Launcher Mode (`Alt + Space`):**
-   - Frameless floating window (`760px` width, adaptive height `120px` collapsed up to `560px` with results, `12px` window corner radius, centered horizontally in the upper third of the screen at `18vh`).
-2. **Expanded Workspace & WebAssembly Playground Mode:**
-   - Contained asymmetric 2-column CSS Grid (`max-width: 1320px`, `grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.85fr)`, `gap: 1px` hairline split over `#111214`):
-     - **Left Column:** Command search bar, filter chips, and scrollable result stream.
-     - **Right Column:** Live **Under the Hood Index Visualizer** and `.qseg` segment telemetry (plus drag-and-drop corpus uploader on Web).
-3. **Responsive Collapse (`< 860px`):**
-   - Collapses cleanly to a single column (`100%` width, zero horizontal scroll); the Visualizer switches cleanly via a top segmented tab (`Results` | `Index Internals` | `Folders`).
-   - Full-viewport web playground uses `min-height: 100dvh` (never `100vh`).
+- **Sans-Serif Display & UI:** Self-hosted `Geist Variable` (`@fontsource-variable/geist`) bundled locally with `font-display: swap` for offline Desktop reliability and zero external font requests.
+- **Engineered Monospace:** Self-hosted `JetBrains Mono Variable` (`@fontsource-variable/jetbrains-mono`) with `font-variant-numeric: tabular-nums` on all latency (`us` / `ms`), BM25 scores, byte counts, and benchmark metrics.
+- **Iconography:** Single family (`@phosphor-icons/react` direct CSR subpath imports) standardized at `weight="regular"`. Hand-rolled SVG icon paths, emojis, `Inter`, and serif typefaces are banned.
+- **Shape Consistency Lock:** Strict two-tier corner-radius system across all components: `rounded-xl` (`12px`) for elevated chambers and media frames; `rounded-md` (`6px`) for interactive buttons, inputs, inline tokens, and snippet `<mark>` highlights.
 
 ---
 
-## 6. Motion & Interaction
+## 4. Dual-Surface Architecture (`ui/src/backend.ts`)
 
-- **Keyboard-First Navigation:**
-  - `Alt + Space`: Toggle Desktop window visibility and auto-focus query input.
-  - `ArrowDown` / `ArrowUp`: Move active selection across results without losing input focus.
-  - `Enter`: Open selected file in default OS application (Desktop) or expand full document preview (Web).
-  - `Ctrl + Enter`: Reveal file in Windows Explorer.
-  - `Tab`: Toggle focus/visibility of the **Index Visualizer** breakdown for the selected hit.
-  - `Escape`: Clear query if non-empty; hide launcher window if empty.
-- **Hardware-Accelerated Motion Only:**
-  - Animate exclusively via `transform` and `opacity` using `cubic-bezier(0.22, 1, 0.36, 1)` (`120ms` duration). Never animate `height`, `width`, `top`, or `left`.
-
----
-
-## 7. Anti-Patterns (Strictly Banned)
-
-- **No Emojis Anywhere:** Use crisp `16px` stroke SVG icons (`stroke-width: 1.75`) for file formats, folders, and status indicators.
-- **No AI Purple/Blue Neon:** Zero purple gradients, zero glowing cyan drop-shadows, zero rainbow text headers.
-- **No Pure Black (`#000000`):** Always ground surfaces on **Obsidian Canvas** (`#111214`) and **Slate Chamber** (`#17191D`).
-- **No `Inter` or Serif Fonts:** Strictly `Geist` + `JetBrains Mono`.
-- **No Nested Card Soup:** Never place bordered cards inside bordered cards inside a bordered modal; use `1px` hairline dividers and surface tonal shifts.
-- **No Marketing Cliché Copy:** Never write "Unleash Next-Gen AI Search" or "Seamless Workflow". Write concrete engineering copy (e.g., `Indexed 10,000 files in 2.4s · Segment #04 CRC32 Verified`).
+1. **WebAssembly Showcase & Live Workbench (`mode: "wasm"`):**
+   - Renders above-the-fold static showcase markup immediately on first paint while `quarry_wasm` compiles asynchronously inside `#workbench`.
+   - Sticky single-line top navigation (`64px` height) with Light/Dark theme switch (persisting to `localStorage` only on explicit user toggle so OS `prefers-color-scheme` stays reactive by default) and repository link.
+   - Asymmetric Split Hero fitting initial laptop viewports (`1366x768`) with studio hardware photography and height-matched CTAs.
+   - Bounded interactive `quarry_wasm` search & index visualizer workbench (`lg:h-[580px]`, internal scroll, WAI-ARIA 1.2 combobox/listbox separation, hairline-divided telemetry without nested card soup, and chunked drag-and-drop file mounting with `.del` tombstone deduplication).
+   - 5-cell asymmetric `.qseg` architecture bento, open `1px`-hairline `10,000`-document benchmark ledger, native Windows `Alt + Space` hardware showcase with hairline spec rows, and minimal footer.
+2. **Windows Tauri v2 Desktop Launcher (`mode: "desktop"`):**
+   - Renders `SearchWorkbench` inside a viewport-locked `100dvh` (`1080x680`) native container so multi-hit result streams and telemetry scroll strictly inside their panes without outer window overflow, preserving instant `Alt + Space` focus, full `Tab` keyboard reachability, `ArrowUp`/`ArrowDown` selection, `Enter` open, `Ctrl+Enter` Explorer reveal, and `Escape` clear/hide.

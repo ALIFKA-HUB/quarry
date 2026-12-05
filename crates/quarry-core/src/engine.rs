@@ -181,6 +181,23 @@ impl SearchIndex {
         Ok(None)
     }
 
+    pub fn mark_deleted_by_external_id(&mut self, external_id: &str) -> Result<u32> {
+        let mut newly_deleted = 0_u32;
+        for seg in &mut self.segments {
+            let count = seg.reader.stats().doc_count;
+            for doc_id in 0..count {
+                if seg.tombstones.is_deleted(doc_id) {
+                    continue;
+                }
+                if seg.reader.doc_meta(doc_id)?.external_id == external_id {
+                    seg.tombstones.mark_deleted(doc_id);
+                    newly_deleted = newly_deleted.saturating_add(1);
+                }
+            }
+        }
+        Ok(newly_deleted)
+    }
+
     pub fn search(&self, raw_query: &str, limit: usize) -> Result<SearchResponse> {
         self.search_internal(raw_query, limit, None)
     }

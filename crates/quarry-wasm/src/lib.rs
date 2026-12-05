@@ -56,9 +56,7 @@ impl WasmQuarryEngine {
 
     pub fn add_documents_json(&mut self, docs_json: &str) -> Result<u32, JsValue> {
         let inputs = parse_browser_files_json(docs_json).map_err(|e| JsValue::from_str(&e))?;
-        let count = inputs.len() as u32;
-        self.mount_docs(inputs).map_err(|e| JsValue::from_str(&e))?;
-        Ok(count)
+        self.mount_docs(inputs).map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn search_json(&self, query: &str, limit: usize) -> Result<String, JsValue> {
@@ -86,12 +84,29 @@ impl WasmQuarryEngine {
 }
 
 impl WasmQuarryEngine {
-    fn mount_docs(&mut self, docs: Vec<DocumentInput>) -> Result<(), String> {
+    fn mount_docs(&mut self, docs: Vec<DocumentInput>) -> Result<u32, String> {
         if docs.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let mut builder = SegmentBuilder::new();
+        let mut deduped: Vec<DocumentInput> = Vec::with_capacity(docs.len());
         for doc in docs {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.external_id == doc.external_id)
+            {
+                *existing = doc;
+            } else {
+                deduped.push(doc);
+            }
+        }
+        for doc in &deduped {
+            self.index
+                .mark_deleted_by_external_id(&doc.external_id)
+                .map_err(|e| e.to_string())?;
+        }
+        let mounted_count = deduped.len() as u32;
+        let mut builder = SegmentBuilder::new();
+        for doc in deduped {
             builder.add_document(doc);
         }
         let raw = builder.build_bytes();
@@ -100,7 +115,7 @@ impl WasmQuarryEngine {
         self.next_seg += 1;
         self.index
             .add_segment(seg_id, reader, TombstoneBitmap::new());
-        Ok(())
+        Ok(mounted_count)
     }
 }
 
@@ -216,5 +231,20 @@ mod tests {
         assert_eq!(added, 1);
         let res = engine.search_json("drag drop", 5).expect("search dropped");
         assert!(res.contains("dropped/notes.md"));
+
+        // Re-uploading the same external_id tombstones the stale segment entry
+        let updated = engine
+            .add_documents_json(
+                r#"[{"path":"dropped/notes.md","ext":"md","text":"Quarry replacement content"}]"#,
+            )
+            .expect("replace doc");
+        assert_eq!(updated, 1);
+        let stale = engine.search_json("drag drop", 5).expect("stale check");
+        assert!(!stale.contains("dropped/notes.md"));
+        let fresh = engine
+            .search_json("replacement", 5)
+            .expect("fresh check");
+        assert!(fresh.contains("dropped/notes.md"));
+        assert!(fresh.contains(r#""deleted_docs":1"#));
     }
 }

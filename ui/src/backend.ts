@@ -1,3 +1,4 @@
+import { WASM_INGEST_CHUNK_BYTES } from "./constants";
 import type { CatalogStatus, SearchResponse } from "./types";
 
 declare global {
@@ -17,6 +18,10 @@ export interface SearchBackend {
   hideWindow?(): Promise<void>;
   getDocumentText?(externalId: string): Promise<string>;
   ingestDroppedFiles?(files: { path: string; ext: string; text: string }[]): Promise<number>;
+}
+
+export function isDesktopEnvironment(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
 
 export async function createBackend(): Promise<SearchBackend> {
@@ -40,20 +45,30 @@ export async function createBackend(): Promise<SearchBackend> {
   const engine = new wasmMod.WasmQuarryEngine();
   let liveDocs = 8;
   let segments = 1;
+  let generation = 1;
+  const uploadedPaths = new Set<string>();
+
+  const syncFromExplain = (parsed: SearchResponse) => {
+    liveDocs = Math.max(0, parsed.explain.total_docs - parsed.explain.deleted_docs);
+    segments = parsed.explain.active_segments;
+  };
 
   return {
     mode: "wasm",
     async search(query, limit) {
       const raw = engine.search_json(query, limit);
       const parsed = JSON.parse(raw) as SearchResponse;
-      liveDocs = parsed.explain.total_docs - parsed.explain.deleted_docs;
-      segments = parsed.explain.active_segments;
+      syncFromExplain(parsed);
       return parsed;
     },
     async status() {
+      const roots = ["browser://starter-corpus"];
+      if (uploadedPaths.size > 0) {
+        roots.push(`browser://local-uploads (${uploadedPaths.size} file${uploadedPaths.size === 1 ? "" : "s"})`);
+      }
       return {
-        generation: segments,
-        watched_roots: ["browser://starter-corpus"],
+        generation,
+        watched_roots: roots,
         active_segments: segments,
         live_documents: liveDocs,
         skipped_counts: {},
@@ -63,10 +78,36 @@ export async function createBackend(): Promise<SearchBackend> {
       return engine.get_document_text(externalId);
     },
     async ingestDroppedFiles(files) {
-      const added = engine.add_documents_json(JSON.stringify(files));
-      liveDocs += added;
-      segments += 1;
-      return added;
+      if (files.length === 0) {
+        return 0;
+      }
+
+      let totalMounted = 0;
+      let chunk: { path: string; ext: string; text: string }[] = [];
+      let chunkBytes = 0;
+
+      const flushChunk = () => {
+        if (chunk.length === 0) return;
+        totalMounted += engine.add_documents_json(JSON.stringify(chunk));
+        generation += 1;
+        chunk = [];
+        chunkBytes = 0;
+      };
+
+      for (const file of files) {
+        const approxBytes = file.text.length * 2 + file.path.length;
+        if (chunk.length > 0 && chunkBytes + approxBytes > WASM_INGEST_CHUNK_BYTES) {
+          flushChunk();
+        }
+        chunk.push(file);
+        chunkBytes += approxBytes;
+        uploadedPaths.add(file.path);
+      }
+      flushChunk();
+
+      const probe = JSON.parse(engine.search_json("", 1)) as SearchResponse;
+      syncFromExplain(probe);
+      return totalMounted;
     },
   };
 }
