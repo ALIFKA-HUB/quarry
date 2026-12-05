@@ -1,7 +1,7 @@
 # Quarry — Spesifikasi Desain & Arsitektur (v1.0)
 
 - **Tanggal:** 2026-12-05
-- **Status:** Draft Menunggu Persetujuan Akhir (*User Review Gate*)
+- **Status:** Disetujui (*Approved v1.0*)
 - **Target Platform:** Windows Desktop (Tauri v2 + Native Rust) & Browser Live Demo (WebAssembly di GitHub Pages)
 - **Repositori:** `https://github.com/ALIFKA-HUB/quarry`
 
