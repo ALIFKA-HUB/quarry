@@ -1,0 +1,21 @@
+[package]
+name = "quarry-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ignore.workspace = true
+memmap2.workspace = true
+notify.workspace = true
+pdf-extract.workspace = true
+quick-xml.workspace = true
+quarry-core.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"
