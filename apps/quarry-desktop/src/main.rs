@@ -245,4 +245,15 @@ mod tests {
         assert!(dir.ends_with(Path::new("Quarry").join("index")));
         assert!(validate_target_exists("Z:/nonexistent/quarry/missing_file.txt").is_err());
     }
+
+    #[test]
+    fn embeds_frontend_dist_assets_instead_of_dev_server() {
+        let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let index_html = ctx
+            .assets()
+            .get(&"index.html".into())
+            .expect("embedded index.html must exist in custom-protocol build");
+        let html_str = std::str::from_utf8(&index_html).expect("valid utf8 html");
+        assert!(html_str.contains("Quarry"));
+    }
 }

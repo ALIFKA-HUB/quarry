@@ -47,6 +47,7 @@ quarry/
 
 ## Running Locally on Windows
 
+- **Embedded UI (`custom-protocol`):** `quarry-desktop` enables Tauri's `custom-protocol` feature by default so `cargo build --release -p quarry-desktop` embeds `ui/dist` directly into the executable (build `ui/` first via `npm run build`). Pass `--no-default-features` only when developing against Vite's `http://localhost:5173` dev server.
 - **GNU toolchain (`x86_64-pc-windows-gnu`):** Local builds produce `target/release/quarry-desktop.exe` dynamically linked against `WebView2Loader.dll`. If you copy or move `quarry-desktop.exe` to another folder (such as `Downloads`), keep `target/release/WebView2Loader.dll` in the same directory alongside it.
 - **MSVC toolchain (`x86_64-pc-windows-msvc`):** Building with the MSVC target statically links `WebView2LoaderStatic.lib` into a standalone single-file `.exe` with no sidecar DLL required.
 
