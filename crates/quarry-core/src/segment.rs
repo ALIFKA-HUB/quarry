@@ -472,10 +472,13 @@ impl SegmentReader {
     }
 
     pub fn fuzzy_candidates(&self, query_term: &str) -> Result<(Vec<(String, u8)>, usize)> {
-        let max_d = max_fuzzy_distance(query_term.chars().count());
+        let char_len = query_term.chars().count();
+        let max_d = max_fuzzy_distance(char_len);
         if max_d == 0 {
             return Ok((Vec::new(), 0));
         }
+        let min_jaccard_pct = if char_len <= 6 { 25 } else { 30 };
+        let min_jaccard = min_jaccard_pct as f32 / 100.0;
         let q_tris = extract_trigrams(query_term);
         if q_tris.is_empty() {
             return Ok((Vec::new(), 0));
@@ -503,13 +506,13 @@ impl SegmentReader {
             idx = end;
 
             // Since |A ∪ B| >= |A|, Jaccard = |A ∩ B| / |A ∪ B| <= shared / |q_tris|.
-            if shared * 10 < q_tris.len() * 3 {
+            if shared * 100 < q_tris.len() * min_jaccard_pct {
                 continue;
             }
 
             let (cand_term, _) = self.term_entry_at(term_id)?;
             let c_tris = extract_trigrams(cand_term);
-            if trigram_jaccard(&q_tris, &c_tris) < 0.30 {
+            if trigram_jaccard(&q_tris, &c_tris) < min_jaccard {
                 continue;
             }
             if let Some(dist) = damerau_levenshtein_bounded(query_term, cand_term, max_d) {

@@ -1,4 +1,5 @@
 pub mod bytes;
+pub mod engine;
 pub mod error;
 pub mod fuzzy;
 pub mod query;
