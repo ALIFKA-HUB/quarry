@@ -223,6 +223,19 @@ impl SearchIndex {
         let avgdl = (total_tokens as f32 / live_docs as f32).max(1.0);
 
         if ast.terms.is_empty() && ast.phrases.is_empty() {
+            if ast.ext_filter.is_some() || ast.path_filter.is_some() {
+                return self.browse_filtered(
+                    ast,
+                    limit,
+                    now_us,
+                    total_timer,
+                    parse_us,
+                    total_docs,
+                    deleted_docs,
+                    total_index_bytes,
+                    total_postings_bytes,
+                );
+            }
             return Ok(SearchResponse {
                 hits: Vec::new(),
                 explain: QueryExplain {
@@ -507,6 +520,104 @@ impl SearchIndex {
                 total_us: total_timer.elapsed_us(),
                 ast,
                 expansions,
+                active_segments: self.segments.len(),
+                total_docs,
+                deleted_docs,
+                total_index_bytes,
+                total_postings_bytes,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn browse_filtered(
+        &self,
+        ast: QueryAst,
+        limit: usize,
+        now_us: Option<fn() -> u64>,
+        total_timer: ClockTimer,
+        parse_us: u64,
+        total_docs: u32,
+        deleted_docs: u32,
+        total_index_bytes: u64,
+        total_postings_bytes: u64,
+    ) -> Result<SearchResponse> {
+        let t_lookup = ClockTimer::start(now_us);
+        let mut excluded_docs: HashSet<(usize, u32)> = HashSet::new();
+        for ex in &ast.excluded {
+            for (s_idx, seg) in self.segments.iter().enumerate() {
+                for p in seg.reader.postings_without_positions(ex)? {
+                    excluded_docs.insert((s_idx, p.doc_id));
+                }
+            }
+        }
+        let lookup_us = t_lookup.elapsed_us();
+
+        let t_score = ClockTimer::start(now_us);
+        let mut matched: Vec<(u64, usize, u32)> = Vec::new();
+        for (s_idx, seg) in self.segments.iter().enumerate() {
+            let count = seg.reader.stats().doc_count;
+            for doc_id in 0..count {
+                if seg.tombstones.is_deleted(doc_id)
+                    || (!excluded_docs.is_empty() && excluded_docs.contains(&(s_idx, doc_id)))
+                {
+                    continue;
+                }
+                let (_, ext, path) = seg.reader.doc_filter_info(doc_id)?;
+                if passes_filters(ext, path, &ast) {
+                    let meta = seg.reader.doc_meta(doc_id)?;
+                    matched.push((meta.modified_unix, s_idx, doc_id));
+                }
+            }
+        }
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        matched.truncate(limit.min(20));
+        let scoring_us = t_score.elapsed_us();
+
+        let t_snip = ClockTimer::start(now_us);
+        let empty_terms = HashSet::new();
+        let mut hits = Vec::with_capacity(matched.len());
+        for (_, s_idx, doc_id) in matched {
+            let reader = &self.segments[s_idx].reader;
+            let meta = reader.doc_meta(doc_id)?;
+            let full_text = reader.doc_text(doc_id)?;
+            let (snippet, highlights, _) =
+                build_snippet(&full_text, is_code_extension(&meta.ext), &empty_terms, &[]);
+            let (page_or_line, is_page) = if let Some(&(_, p)) = meta.page_breaks.first() {
+                (p, true)
+            } else {
+                (1, false)
+            };
+            let breakdown = ScoreBreakdown {
+                bm25_base: 1.0,
+                proximity_bonus: 0.0,
+                fuzzy_multiplier: 1.0,
+                final_score: 1.0,
+            };
+            hits.push(SearchHit {
+                external_id: meta.external_id,
+                path: meta.path,
+                ext: meta.ext,
+                page_or_line,
+                is_page,
+                score: 1.0,
+                breakdown,
+                snippet,
+                highlights,
+            });
+        }
+        let snippet_us = t_snip.elapsed_us();
+
+        Ok(SearchResponse {
+            hits,
+            explain: QueryExplain {
+                parse_us,
+                lookup_us,
+                scoring_us,
+                snippet_us,
+                total_us: total_timer.elapsed_us(),
+                ast,
+                expansions: Vec::new(),
                 active_segments: self.segments.len(),
                 total_docs,
                 deleted_docs,
@@ -981,5 +1092,10 @@ mod tests {
             .expect("clocked");
         assert!(timed.explain.total_us > 0);
         assert!(timed.explain.lookup_us > 0);
+
+        // Filter-only queries (e.g. `ext:pdf` or `path:kuliah`) return matching live documents
+        let filter_only = idx.search("ext:pdf -bntropi", 10).expect("filter only");
+        assert_eq!(filter_only.hits.len(), 1);
+        assert_eq!(filter_only.hits[0].external_id, "pdf1");
     }
 }
