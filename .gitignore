@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Frontend & Tauri build outputs
+node_modules/
+dist/
+dist-wasm/
+pkg/
+
+# Local Quarry index data & benchmark corpus
+*.qseg
+*.del
+*.qtmp
+.quarry-index/
+.bench-corpus/
+
+# Brainstorming & editor scratch files
+.superpowers/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+.env
+.env.*
