@@ -213,11 +213,18 @@ impl SearchIndex {
         let mut expansions = Vec::new();
         let mut resolved_terms: Vec<ResolvedTerm> = Vec::new();
         let mut highlight_terms: HashSet<String> = HashSet::new();
+        let need_positions = ast.terms.len() > 1;
+        let mut has_fuzzy_expansion = false;
 
         for (q_idx, q_term) in ast.terms.iter().enumerate() {
             let mut exact_hits = Vec::new();
             for (s_idx, seg) in self.segments.iter().enumerate() {
-                for p in seg.reader.postings(q_term)? {
+                let plist = if need_positions {
+                    seg.reader.postings(q_term)?
+                } else {
+                    seg.reader.postings_without_positions(q_term)?
+                };
+                for p in plist {
                     if !seg.tombstones.is_deleted(p.doc_id) {
                         exact_hits.push((s_idx, p));
                     }
@@ -263,7 +270,12 @@ impl SearchIndex {
                 for (cand, dist) in sorted_cands {
                     let mut f_hits = Vec::new();
                     for (s_idx, seg) in self.segments.iter().enumerate() {
-                        for p in seg.reader.postings(&cand)? {
+                        let plist = if need_positions {
+                            seg.reader.postings(&cand)?
+                        } else {
+                            seg.reader.postings_without_positions(&cand)?
+                        };
+                        for p in plist {
                             if !seg.tombstones.is_deleted(p.doc_id) {
                                 f_hits.push((s_idx, p));
                             }
@@ -271,6 +283,7 @@ impl SearchIndex {
                     }
                     let df = f_hits.len() as u32;
                     if df > 0 {
+                        has_fuzzy_expansion = true;
                         highlight_terms.insert(cand.clone());
                         expansions.push(TokenExpansion {
                             raw_term: q_term.clone(),
@@ -294,7 +307,7 @@ impl SearchIndex {
         let mut excluded_docs: HashSet<(usize, u32)> = HashSet::new();
         for ex in &ast.excluded {
             for (s_idx, seg) in self.segments.iter().enumerate() {
-                for p in seg.reader.postings(ex)? {
+                for p in seg.reader.postings_without_positions(ex)? {
                     excluded_docs.insert((s_idx, p.doc_id));
                 }
             }
@@ -304,7 +317,11 @@ impl SearchIndex {
         // Scoring
         let t_score = StepTimer::start();
         let mut doc_scores: HashMap<(usize, u32), DocScoreAcc> = HashMap::new();
-        let mut seen_per_qterm: HashSet<(usize, usize, u32)> = HashSet::new();
+        let mut seen_per_qterm: HashSet<(usize, usize, u32)> = if has_fuzzy_expansion {
+            HashSet::new()
+        } else {
+            HashSet::with_capacity(0)
+        };
 
         for resolved in &resolved_terms {
             let n = live_docs as f32;
@@ -313,17 +330,17 @@ impl SearchIndex {
 
             for (s_idx, p) in &resolved.postings {
                 let doc_key = (*s_idx, p.doc_id);
-                if excluded_docs.contains(&doc_key) {
+                if !excluded_docs.is_empty() && excluded_docs.contains(&doc_key) {
                     continue;
                 }
-                if !seen_per_qterm.insert((resolved.query_idx, *s_idx, p.doc_id)) {
+                if has_fuzzy_expansion && !seen_per_qterm.insert((resolved.query_idx, *s_idx, p.doc_id)) {
                     continue;
                 }
-                let meta = self.segments[*s_idx].reader.doc_meta(p.doc_id)?;
-                if !passes_filters(&meta.ext, &meta.path, &ast) {
+                let (token_len, ext, path) = self.segments[*s_idx].reader.doc_filter_info(p.doc_id)?;
+                if !passes_filters(ext, path, &ast) {
                     continue;
                 }
-                let dl = (meta.token_len as f32).max(1.0);
+                let dl = (token_len as f32).max(1.0);
                 let tf = p.term_freq as f32;
                 let norm_tf = (tf * (BM25_K1 + 1.0))
                     / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)));
@@ -332,7 +349,9 @@ impl SearchIndex {
                 let entry = doc_scores.entry(doc_key).or_default();
                 entry.bm25_base += contrib;
                 entry.max_dist = entry.max_dist.max(resolved.edit_dist);
-                entry.pos_groups.push(p.positions.clone());
+                if need_positions {
+                    entry.pos_groups.push(p.positions.clone());
+                }
             }
         }
 
@@ -476,14 +495,25 @@ impl SearchIndex {
             if empty {
                 continue;
             }
-            for (&doc_id, first_positions) in &term_lists[0] {
-                if seg.tombstones.is_deleted(doc_id) || excluded.contains(&(s_idx, doc_id)) {
+            let smallest_idx = term_lists
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, m)| m.len())
+                .map_or(0, |(idx, _)| idx);
+            for &doc_id in term_lists[smallest_idx].keys() {
+                if seg.tombstones.is_deleted(doc_id)
+                    || (!excluded.is_empty() && excluded.contains(&(s_idx, doc_id)))
+                {
                     continue;
                 }
-                let meta = seg.reader.doc_meta(doc_id)?;
-                if !passes_filters(&meta.ext, &meta.path, ast) {
+                if !(0..term_lists.len()).all(|k| k == smallest_idx || term_lists[k].contains_key(&doc_id)) {
                     continue;
                 }
+                let (_, ext, path) = seg.reader.doc_filter_info(doc_id)?;
+                if !passes_filters(ext, path, ast) {
+                    continue;
+                }
+                let first_positions = &term_lists[0][&doc_id];
                 let matched = first_positions.iter().any(|&start_pos| {
                     (1..term_lists.len()).all(|offset| {
                         term_lists[offset].get(&doc_id).is_some_and(|pos_vec| {
@@ -502,6 +532,23 @@ impl SearchIndex {
     }
 }
 
+fn contains_path_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|win| {
+        win.iter().zip(n.iter()).all(|(&a, &b)| {
+            let a_norm = if a == b'\\' { b'/' } else { a.to_ascii_lowercase() };
+            a_norm == b
+        })
+    })
+}
+
 fn passes_filters(ext: &str, path: &str, ast: &QueryAst) -> bool {
     if let Some(req_ext) = &ast.ext_filter {
         if !ext.eq_ignore_ascii_case(req_ext) {
@@ -509,8 +556,7 @@ fn passes_filters(ext: &str, path: &str, ast: &QueryAst) -> bool {
         }
     }
     if let Some(req_path) = &ast.path_filter {
-        let norm_path = path.replace('\\', "/").to_lowercase();
-        if !norm_path.contains(req_path) {
+        if !contains_path_ignore_case(path, req_path) {
             return false;
         }
     }

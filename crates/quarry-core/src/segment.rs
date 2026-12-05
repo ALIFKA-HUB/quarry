@@ -102,21 +102,34 @@ impl SegmentBuilder {
                 });
             }
 
-            let meta = StoredDocMeta {
-                external_id: doc.external_id.clone(),
-                path: doc.path.clone(),
-                ext: doc.ext.clone(),
-                modified_unix: doc.modified_unix,
-                byte_size: doc.byte_size,
-                token_len,
-                page_breaks: doc.page_breaks.clone(),
-            };
-            let meta_json = serde_json::to_vec(&meta).unwrap_or_default();
+            let ext_bytes = truncate_utf8_bytes(&doc.ext, u16::MAX as usize);
+            let path_bytes = truncate_utf8_bytes(&doc.path, u16::MAX as usize);
+            let ext_id_bytes = truncate_utf8_bytes(&doc.external_id, u16::MAX as usize);
+            let mut meta_bin = Vec::with_capacity(
+                24 + ext_bytes.len()
+                    + path_bytes.len()
+                    + ext_id_bytes.len()
+                    + doc.page_breaks.len() * 8,
+            );
+            meta_bin.extend_from_slice(&token_len.to_le_bytes());
+            meta_bin.extend_from_slice(&doc.modified_unix.to_le_bytes());
+            meta_bin.extend_from_slice(&doc.byte_size.to_le_bytes());
+            meta_bin.extend_from_slice(&(ext_bytes.len() as u16).to_le_bytes());
+            meta_bin.extend_from_slice(ext_bytes);
+            meta_bin.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+            meta_bin.extend_from_slice(path_bytes);
+            meta_bin.extend_from_slice(&(ext_id_bytes.len() as u16).to_le_bytes());
+            meta_bin.extend_from_slice(ext_id_bytes);
+            meta_bin.extend_from_slice(&(doc.page_breaks.len() as u32).to_le_bytes());
+            for &(off, page) in &doc.page_breaks {
+                meta_bin.extend_from_slice(&off.to_le_bytes());
+                meta_bin.extend_from_slice(&page.to_le_bytes());
+            }
             let compressed_text = lz4_flex::compress_prepend_size(doc.text.as_bytes());
 
-            let mut record = Vec::with_capacity(8 + meta_json.len() + compressed_text.len());
-            record.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
-            record.extend_from_slice(&meta_json);
+            let mut record = Vec::with_capacity(8 + meta_bin.len() + compressed_text.len());
+            record.extend_from_slice(&(meta_bin.len() as u32).to_le_bytes());
+            record.extend_from_slice(&meta_bin);
             record.extend_from_slice(&(compressed_text.len() as u32).to_le_bytes());
             record.extend_from_slice(&compressed_text);
             doc_blobs.push(record);
@@ -341,10 +354,48 @@ impl SegmentReader {
         }
     }
 
+    pub fn doc_filter_info(&self, doc_id: u32) -> Result<(u32, &str, &str)> {
+        let (meta_slice, _) = self.doc_record_slices(doc_id)?;
+        let token_len = read_u32(meta_slice, 0)?;
+        let mut cursor = 20_usize;
+        let ext = read_len_prefixed_str(meta_slice, &mut cursor)?;
+        let path = read_len_prefixed_str(meta_slice, &mut cursor)?;
+        Ok((token_len, ext, path))
+    }
+
     pub fn doc_meta(&self, doc_id: u32) -> Result<StoredDocMeta> {
         let (meta_slice, _) = self.doc_record_slices(doc_id)?;
-        serde_json::from_slice(meta_slice)
-            .map_err(|_| QuarryError::CorruptSegment("invalid doc_meta json"))
+        let token_len = read_u32(meta_slice, 0)?;
+        let modified_unix = read_u64(meta_slice, 4)?;
+        let byte_size = read_u64(meta_slice, 12)?;
+        let mut cursor = 20_usize;
+        let ext = read_len_prefixed_str(meta_slice, &mut cursor)?.to_string();
+        let path = read_len_prefixed_str(meta_slice, &mut cursor)?.to_string();
+        let external_id = read_len_prefixed_str(meta_slice, &mut cursor)?.to_string();
+        let pb_len = read_u32(meta_slice, cursor)? as usize;
+        cursor += 4;
+        let pb_bytes = pb_len
+            .checked_mul(8)
+            .and_then(|n| cursor.checked_add(n))
+            .ok_or(QuarryError::CorruptSegment("page_breaks overflow"))?;
+        if pb_bytes > meta_slice.len() {
+            return Err(QuarryError::CorruptSegment("page_breaks out of bounds"));
+        }
+        let mut page_breaks = Vec::with_capacity(pb_len.min(4096));
+        for i in 0..pb_len {
+            let off = read_u32(meta_slice, cursor + i * 8)?;
+            let page = read_u32(meta_slice, cursor + i * 8 + 4)?;
+            page_breaks.push((off, page));
+        }
+        Ok(StoredDocMeta {
+            external_id,
+            path,
+            ext,
+            modified_unix,
+            byte_size,
+            token_len,
+            page_breaks,
+        })
     }
 
     pub fn doc_text(&self, doc_id: u32) -> Result<String> {
@@ -426,6 +477,14 @@ impl SegmentReader {
     }
 
     pub fn postings(&self, target: &str) -> Result<Vec<Posting>> {
+        self.postings_with_options(target, true)
+    }
+
+    pub fn postings_without_positions(&self, target: &str) -> Result<Vec<Posting>> {
+        self.postings_with_options(target, false)
+    }
+
+    fn postings_with_options(&self, target: &str, include_positions: bool) -> Result<Vec<Posting>> {
         let Some(p_off) = self.lookup_term_offset(target)? else {
             return Ok(Vec::new());
         };
@@ -443,7 +502,12 @@ impl SegmentReader {
         let mut out = Vec::with_capacity(df.min(4096));
         for doc_id in doc_ids {
             let tf = decode_varint_u32(posting_slice, &mut cursor)?;
-            let positions = decode_deltas(posting_slice, &mut cursor, tf as usize)?;
+            let positions = if include_positions {
+                decode_deltas(posting_slice, &mut cursor, tf as usize)?
+            } else {
+                skip_varints(posting_slice, &mut cursor, tf as usize)?;
+                Vec::new()
+            };
             out.push(Posting {
                 doc_id,
                 term_freq: tf,
@@ -584,6 +648,37 @@ impl SegmentReader {
         }
         Ok(out)
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+fn read_len_prefixed_str<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a str> {
+    let len = read_u16(bytes, *cursor)? as usize;
+    *cursor += 2;
+    let end = cursor
+        .checked_add(len)
+        .ok_or(QuarryError::CorruptSegment("meta string overflow"))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or(QuarryError::CorruptSegment("meta string out of bounds"))?;
+    *cursor = end;
+    std::str::from_utf8(slice).map_err(|_| QuarryError::CorruptSegment("invalid utf8 meta string"))
+}
+
+fn skip_varints(bytes: &[u8], cursor: &mut usize, count: usize) -> Result<()> {
+    for _ in 0..count {
+        let _ = decode_varint_u32(bytes, cursor)?;
+    }
+    Ok(())
 }
 
 fn u64_to_usize(v: u64) -> Result<usize> {

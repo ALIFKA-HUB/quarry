@@ -557,13 +557,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "quarry-bench"
+version = "0.1.0"
+dependencies = [
+ "quarry-core",
+ "quarry-ingest",
+ "tempfile",
+]
+
+[[package]]
 name = "quarry-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
  "lz4_flex",
  "serde",
- "serde_json",
  "thiserror",
 ]
 

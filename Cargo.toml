@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/quarry-core",
     "crates/quarry-ingest",
+    "crates/quarry-bench",
 ]
 
 [workspace.package]

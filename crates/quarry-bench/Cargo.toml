@@ -1,0 +1,10 @@
+[package]
+name = "quarry-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+quarry-core.workspace = true
+quarry-ingest = { path = "../quarry-ingest" }
+tempfile = "3.14"
