@@ -10,6 +10,8 @@ pub enum IngestError {
     Json(#[from] serde_json::Error),
     #[error("watcher error: {0}")]
     Watch(#[from] notify::Error),
+    #[error("catalog lock poisoned")]
+    LockPoisoned,
 }
 
 pub type Result<T> = std::result::Result<T, IngestError>;

@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::catalog::IndexCatalog;
+use crate::catalog::ConcurrentCatalog;
 use crate::error::Result;
 
 pub struct FolderWatcher {
@@ -15,7 +15,7 @@ pub struct FolderWatcher {
 }
 
 impl FolderWatcher {
-    pub fn start(roots: &[PathBuf], catalog: Arc<Mutex<IndexCatalog>>) -> Result<Self> {
+    pub fn start(roots: &[PathBuf], catalog: Arc<ConcurrentCatalog>) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<PathBuf>();
 
         let mut watcher =
@@ -56,9 +56,7 @@ impl FolderWatcher {
                         if !pending.is_empty() {
                             let batch: Vec<PathBuf> = pending.drain().collect();
                             last_event = None;
-                            if let Ok(mut guard) = catalog.lock() {
-                                let _ = guard.apply_paths_batch(&batch);
-                            }
+                            let _ = catalog.apply_paths_batch(&batch);
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -78,9 +76,8 @@ mod tests {
     fn debounces_and_indexes_newly_written_file() {
         let ws_dir = tempfile::tempdir().expect("ws");
         let idx_dir = tempfile::tempdir().expect("idx");
-        let catalog = Arc::new(Mutex::new(
-            IndexCatalog::open_or_create(idx_dir.path()).expect("open"),
-        ));
+        let catalog =
+            Arc::new(ConcurrentCatalog::open_or_create(idx_dir.path()).expect("open"));
 
         let _watcher = FolderWatcher::start(&[ws_dir.path().to_path_buf()], Arc::clone(&catalog))
             .expect("start watcher");
@@ -94,11 +91,9 @@ mod tests {
         let mut found = false;
         for _ in 0..30 {
             thread::sleep(Duration::from_millis(100));
-            if let Ok(guard) = catalog.lock() {
-                if !guard.search("debounce", 5).expect("search").hits.is_empty() {
-                    found = true;
-                    break;
-                }
+            if !catalog.search("debounce", 5).expect("search").hits.is_empty() {
+                found = true;
+                break;
             }
         }
         assert!(found, "FolderWatcher should index file within 3s");

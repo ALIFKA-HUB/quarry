@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ignore::gitignore::Gitignore;
@@ -11,7 +11,7 @@ use quarry_core::tombstone::TombstoneBitmap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{IngestError, Result};
 use crate::extract::{
     extract_path, is_supported_extension, ExtractOutcome, ExtractedDoc, SkipReason,
 };
@@ -131,147 +131,57 @@ impl IndexCatalog {
 
     pub fn ingest_directory(&mut self, root: &Path) -> Result<IngestReport> {
         let norm_root = normalize_path_str(root);
-        if !self
-            .manifest
-            .watched_roots
-            .iter()
-            .any(|r| path_eq(r, &norm_root))
-        {
-            self.manifest.watched_roots.push(norm_root.clone());
-        }
-
-        let mut candidate_paths = Vec::new();
-        let walker = WalkBuilder::new(root)
-            .hidden(true)
-            .git_ignore(true)
-            .git_global(true)
-            .require_git(false)
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                let name = entry.file_name().to_string_lossy();
-                !matches!(name.as_ref(), "node_modules" | "target" | ".git" | "dist")
-            })
-            .build();
-
-        for dent in walker.flatten() {
-            if dent.file_type().is_some_and(|ft| ft.is_file()) {
-                let p = dent.into_path();
-                if p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(is_supported_extension)
-                {
-                    candidate_paths.push(p);
-                }
-            }
-        }
-
-        // Catch files under `root` that were deleted while offline
-        for known_key in self.manifest.doc_map.keys() {
-            if path_starts_with_dir(known_key, &norm_root) && !Path::new(known_key).exists() {
-                candidate_paths.push(PathBuf::from(known_key));
-            }
-        }
-
-        self.apply_paths_internal(&candidate_paths, false)
+        let snap = self.take_ingest_snapshot(Some(&norm_root));
+        let candidate_paths = walk_directory_candidates(root, &norm_root, &snap.known_docs);
+        let prepared = prepare_ingest_batch(&snap, &candidate_paths, false, Some(norm_root))?;
+        self.commit_prepared_batch(prepared)
     }
 
     pub fn apply_paths_batch(&mut self, paths: &[PathBuf]) -> Result<IngestReport> {
-        self.apply_paths_internal(paths, true)
+        let snap = self.take_ingest_snapshot(None);
+        let prepared = prepare_ingest_batch(&snap, paths, true, None)?;
+        self.commit_prepared_batch(prepared)
     }
 
-    fn apply_paths_internal(
-        &mut self,
-        paths: &[PathBuf],
-        apply_ignore_rules: bool,
-    ) -> Result<IngestReport> {
-        let mut report = IngestReport::default();
-        let mut to_extract = Vec::new();
-        let mut dirty_segments: HashSet<String> = HashSet::new();
-        let mut gitignore_cache: HashMap<PathBuf, Option<Gitignore>> = HashMap::new();
-
-        for p in paths {
-            let key = normalize_path_str(p);
-            if !p.exists() {
-                if self.mark_path_deleted_deferred(&key, &mut dirty_segments) {
-                    report.removed_files += 1;
-                } else {
-                    let child_keys: Vec<String> = self
-                        .manifest
-                        .doc_map
-                        .keys()
-                        .filter(|k| path_starts_with_dir(k, &key))
-                        .cloned()
-                        .collect();
-                    for ck in child_keys {
-                        if self.mark_path_deleted_deferred(&ck, &mut dirty_segments) {
-                            report.removed_files += 1;
-                        }
-                    }
-                }
-                continue;
+    fn take_ingest_snapshot(&self, extra_root: Option<&str>) -> IngestSnapshot {
+        let mut watched_roots = self.manifest.watched_roots.clone();
+        if let Some(nr) = extra_root {
+            if !watched_roots.iter().any(|r| path_eq(r, nr)) {
+                watched_roots.push(nr.to_string());
             }
-            if apply_ignore_rules {
-                if p.is_dir() {
-                    continue;
-                }
-                if is_ignored_relative_path(p, &self.manifest.watched_roots)
-                    || is_gitignored_cached(p, &self.manifest.watched_roots, &mut gitignore_cache)
-                {
-                    continue;
-                }
-                if !p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(is_supported_extension)
-                {
-                    continue;
-                }
-            }
-            if let Ok(meta) = std::fs::metadata(p) {
-                let mod_unix = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                let size = meta.len();
-                if let Some(existing) = self.manifest.doc_map.get(&key) {
-                    if existing.modified_unix == mod_unix && existing.byte_size == size {
-                        continue;
-                    }
-                }
-            }
-            to_extract.push(p.clone());
         }
-
-        let outcomes: Vec<(PathBuf, ExtractOutcome)> = to_extract
-            .par_iter()
-            .map(|p| (p.clone(), extract_path(p)))
+        let known_docs = self
+            .manifest
+            .doc_map
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.modified_unix, v.byte_size)))
             .collect();
+        IngestSnapshot {
+            index_dir: self.index_dir.clone(),
+            next_generation: self.manifest.generation + 1,
+            watched_roots,
+            known_docs,
+        }
+    }
 
-        let mut docs_ready: Vec<ExtractedDoc> = Vec::new();
-        let mut locked_retry: Vec<PathBuf> = Vec::new();
-
-        for (p, outcome) in outcomes {
-            match outcome {
-                ExtractOutcome::Indexed(doc) => docs_ready.push(doc),
-                ExtractOutcome::Skipped(SkipReason::Locked) => locked_retry.push(p),
-                ExtractOutcome::Skipped(reason) => {
-                    *report.skipped.entry(format!("{reason:?}")).or_insert(0) += 1;
-                }
+    fn commit_prepared_batch(&mut self, prepared: PreparedBatch) -> Result<IngestReport> {
+        if let Some(nr) = prepared.added_root {
+            if !self.manifest.watched_roots.iter().any(|r| path_eq(r, &nr)) {
+                self.manifest.watched_roots.push(nr);
             }
         }
 
-        if !locked_retry.is_empty() {
-            std::thread::sleep(Duration::from_millis(3000));
-            for p in locked_retry {
-                match extract_path(&p) {
-                    ExtractOutcome::Indexed(doc) => docs_ready.push(doc),
-                    ExtractOutcome::Skipped(reason) => {
-                        *report.skipped.entry(format!("{reason:?}")).or_insert(0) += 1;
-                    }
-                }
+        let mut report = IngestReport {
+            indexed_files: 0,
+            removed_files: 0,
+            skipped: prepared.skipped,
+            compacted: false,
+        };
+        let mut dirty_segments: HashSet<String> = HashSet::new();
+
+        for del_key in prepared.deleted_keys {
+            if self.mark_path_deleted_deferred(&del_key, &mut dirty_segments) {
+                report.removed_files += 1;
             }
         }
 
@@ -279,43 +189,21 @@ impl IndexCatalog {
             *self.manifest.skipped_counts.entry(k.clone()).or_insert(0) += *v;
         }
 
-        if !docs_ready.is_empty() {
-            let mut builder = SegmentBuilder::new();
-            let seg_id = format!("seg-{:06}", self.manifest.generation + 1);
-            let mut pending_entries = Vec::new();
-
-            for doc in docs_ready {
-                let key = normalize_path_str(Path::new(&doc.path_str));
-                let _ = self.mark_path_deleted_deferred(&key, &mut dirty_segments);
-                let mod_unix = doc.modified_unix;
-                let byte_size = doc.byte_size;
-                let doc_id = builder.add_document(DocumentInput {
-                    external_id: key.clone(),
-                    path: key.clone(),
-                    ext: doc.ext,
-                    modified_unix: mod_unix,
-                    byte_size,
-                    page_breaks: doc.page_breaks,
-                    text: doc.text,
-                });
-                pending_entries.push((
-                    key,
-                    DocEntry {
-                        segment_id: seg_id.clone(),
-                        doc_id,
-                        modified_unix: mod_unix,
-                        byte_size,
-                    },
-                ));
-                report.indexed_files += 1;
+        if let Some(built) = prepared.built_segment {
+            for (key, _) in &built.entries {
+                let _ = self.mark_path_deleted_deferred(key, &mut dirty_segments);
             }
-
+            report.indexed_files = built.entries.len() as u32;
             self.flush_dirty_tombstones(&dirty_segments)?;
-            self.write_and_mount_segment(&seg_id, &builder)?;
-            for (k, entry) in pending_entries {
+
+            let bm = TombstoneBitmap::new();
+            self.tombstones.insert(built.seg_id.clone(), bm.clone());
+            self.search_index
+                .add_segment(built.seg_id.clone(), built.reader, bm);
+            for (k, entry) in built.entries {
                 self.manifest.doc_map.insert(k, entry);
             }
-            self.manifest.active_segments.push(seg_id);
+            self.manifest.active_segments.push(built.seg_id);
         } else if !dirty_segments.is_empty() {
             self.flush_dirty_tombstones(&dirty_segments)?;
         }
@@ -323,6 +211,8 @@ impl IndexCatalog {
         if report.indexed_files > 0 || report.removed_files > 0 {
             self.manifest.generation += 1;
             report.compacted = self.compact_if_needed()?;
+            self.save_manifest()?;
+        } else if self.manifest.generation == 0 && !self.manifest.watched_roots.is_empty() {
             self.save_manifest()?;
         }
 
@@ -481,6 +371,28 @@ fn path_starts_with_dir(path: &str, dir: &str) -> bool {
     path_eq(&path[..dir.len()], dir)
 }
 
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | "target"
+            | ".git"
+            | "dist"
+            | "build"
+            | "out"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | "venv"
+            | ".venv"
+            | "__pycache__"
+            | "vendor"
+            | ".gradle"
+            | ".dart_tool"
+            | "coverage"
+    )
+}
+
 fn is_ignored_relative_path(path: &Path, watched_roots: &[String]) -> bool {
     let norm = normalize_path_str(path);
     let best_root = watched_roots
@@ -494,10 +406,8 @@ fn is_ignored_relative_path(path: &Path, watched_roots: &[String]) -> bool {
         norm.as_str()
     };
 
-    rel.split('/').any(|comp| {
-        matches!(comp, "node_modules" | "target" | ".git" | "dist")
-            || (best_root.is_some() && comp.starts_with('.'))
-    })
+    rel.split('/')
+        .any(|comp| is_ignored_dir_name(comp) || (best_root.is_some() && comp.starts_with('.')))
 }
 
 fn is_gitignored_cached(
@@ -567,6 +477,265 @@ fn clean_stale_temps(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct IngestSnapshot {
+    index_dir: PathBuf,
+    next_generation: u64,
+    watched_roots: Vec<String>,
+    known_docs: HashMap<String, (u64, u64)>,
+}
+
+struct BuiltSegment {
+    seg_id: String,
+    reader: SegmentReader,
+    entries: Vec<(String, DocEntry)>,
+}
+
+struct PreparedBatch {
+    added_root: Option<String>,
+    deleted_keys: Vec<String>,
+    skipped: HashMap<String, u32>,
+    built_segment: Option<BuiltSegment>,
+}
+
+fn walk_directory_candidates(
+    root: &Path,
+    norm_root: &str,
+    known_docs: &HashMap<String, (u64, u64)>,
+) -> Vec<PathBuf> {
+    let mut candidate_paths = Vec::new();
+    let walker = WalkBuilder::new(root)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !is_ignored_dir_name(name.as_ref())
+        })
+        .build();
+
+    for dent in walker.flatten() {
+        if dent.file_type().is_some_and(|ft| ft.is_file()) {
+            let p = dent.into_path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(is_supported_extension)
+            {
+                candidate_paths.push(p);
+            }
+        }
+    }
+
+    for known_key in known_docs.keys() {
+        if path_starts_with_dir(known_key, norm_root) && !Path::new(known_key).exists() {
+            candidate_paths.push(PathBuf::from(known_key));
+        }
+    }
+
+    candidate_paths
+}
+
+fn prepare_ingest_batch(
+    snap: &IngestSnapshot,
+    paths: &[PathBuf],
+    apply_ignore_rules: bool,
+    added_root: Option<String>,
+) -> Result<PreparedBatch> {
+    let mut deleted_keys = Vec::new();
+    let mut skipped: HashMap<String, u32> = HashMap::new();
+    let mut to_extract = Vec::new();
+    let mut gitignore_cache: HashMap<PathBuf, Option<Gitignore>> = HashMap::new();
+
+    for p in paths {
+        let key = normalize_path_str(p);
+        if !p.exists() {
+            if snap.known_docs.contains_key(&key) {
+                deleted_keys.push(key);
+            } else {
+                for k in snap.known_docs.keys() {
+                    if path_starts_with_dir(k, &key) {
+                        deleted_keys.push(k.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if apply_ignore_rules {
+            if p.is_dir() {
+                continue;
+            }
+            if is_ignored_relative_path(p, &snap.watched_roots)
+                || is_gitignored_cached(p, &snap.watched_roots, &mut gitignore_cache)
+            {
+                continue;
+            }
+            if !p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(is_supported_extension)
+            {
+                continue;
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(p) {
+            let mod_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            let size = meta.len();
+            if let Some(&(old_mod, old_size)) = snap.known_docs.get(&key) {
+                if old_mod == mod_unix && old_size == size {
+                    continue;
+                }
+            }
+        }
+        to_extract.push(p.clone());
+    }
+
+    let outcomes: Vec<(PathBuf, ExtractOutcome)> = to_extract
+        .par_iter()
+        .map(|p| (p.clone(), extract_path(p)))
+        .collect();
+
+    let mut docs_ready: Vec<ExtractedDoc> = Vec::new();
+    let mut locked_retry: Vec<PathBuf> = Vec::new();
+
+    for (p, outcome) in outcomes {
+        match outcome {
+            ExtractOutcome::Indexed(doc) => docs_ready.push(doc),
+            ExtractOutcome::Skipped(SkipReason::Locked) => locked_retry.push(p),
+            ExtractOutcome::Skipped(reason) => {
+                *skipped.entry(format!("{reason:?}")).or_insert(0) += 1;
+            }
+        }
+    }
+
+    if !locked_retry.is_empty() {
+        std::thread::sleep(Duration::from_millis(3000));
+        for p in locked_retry {
+            match extract_path(&p) {
+                ExtractOutcome::Indexed(doc) => docs_ready.push(doc),
+                ExtractOutcome::Skipped(reason) => {
+                    *skipped.entry(format!("{reason:?}")).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let built_segment = if !docs_ready.is_empty() {
+        let mut builder = SegmentBuilder::new();
+        let seg_id = format!("seg-{:06}", snap.next_generation);
+        let mut pending_entries = Vec::with_capacity(docs_ready.len());
+
+        for doc in docs_ready {
+            let key = normalize_path_str(Path::new(&doc.path_str));
+            let mod_unix = doc.modified_unix;
+            let byte_size = doc.byte_size;
+            let doc_id = builder.add_document(DocumentInput {
+                external_id: key.clone(),
+                path: key.clone(),
+                ext: doc.ext,
+                modified_unix: mod_unix,
+                byte_size,
+                page_breaks: doc.page_breaks,
+                text: doc.text,
+            });
+            pending_entries.push((
+                key,
+                DocEntry {
+                    segment_id: seg_id.clone(),
+                    doc_id,
+                    modified_unix: mod_unix,
+                    byte_size,
+                },
+            ));
+        }
+
+        let raw = builder.build_bytes();
+        let seg_path = snap.index_dir.join(format!("{seg_id}.qseg"));
+        atomic_write(&seg_path, &raw)?;
+        let mmap = MmapSource::open(&seg_path)?;
+        let reader = SegmentReader::open(Arc::new(mmap))?;
+        Some(BuiltSegment {
+            seg_id,
+            reader,
+            entries: pending_entries,
+        })
+    } else {
+        None
+    };
+
+    Ok(PreparedBatch {
+        added_root,
+        deleted_keys,
+        skipped,
+        built_segment,
+    })
+}
+
+pub struct ConcurrentCatalog {
+    state: RwLock<IndexCatalog>,
+    ingest_gate: Mutex<()>,
+}
+
+impl ConcurrentCatalog {
+    pub fn open_or_create(index_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            state: RwLock::new(IndexCatalog::open_or_create(index_dir)?),
+            ingest_gate: Mutex::new(()),
+        })
+    }
+
+    pub fn status(&self) -> Result<CatalogStatus> {
+        let guard = self.state.read().map_err(|_| IngestError::LockPoisoned)?;
+        Ok(guard.status())
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<SearchResponse> {
+        let guard = self.state.read().map_err(|_| IngestError::LockPoisoned)?;
+        guard.search(query, limit)
+    }
+
+    pub fn get_document_text(&self, external_id: &str) -> Result<Option<String>> {
+        let guard = self.state.read().map_err(|_| IngestError::LockPoisoned)?;
+        guard.get_document_text(external_id)
+    }
+
+    pub fn ingest_directory(&self, root: &Path) -> Result<IngestReport> {
+        let _serial = self
+            .ingest_gate
+            .lock()
+            .map_err(|_| IngestError::LockPoisoned)?;
+        let norm_root = normalize_path_str(root);
+        let snap = {
+            let guard = self.state.read().map_err(|_| IngestError::LockPoisoned)?;
+            guard.take_ingest_snapshot(Some(&norm_root))
+        };
+        let candidate_paths = walk_directory_candidates(root, &norm_root, &snap.known_docs);
+        let prepared = prepare_ingest_batch(&snap, &candidate_paths, false, Some(norm_root))?;
+        let mut guard = self.state.write().map_err(|_| IngestError::LockPoisoned)?;
+        guard.commit_prepared_batch(prepared)
+    }
+
+    pub fn apply_paths_batch(&self, paths: &[PathBuf]) -> Result<IngestReport> {
+        let _serial = self
+            .ingest_gate
+            .lock()
+            .map_err(|_| IngestError::LockPoisoned)?;
+        let snap = {
+            let guard = self.state.read().map_err(|_| IngestError::LockPoisoned)?;
+            guard.take_ingest_snapshot(None)
+        };
+        let prepared = prepare_ingest_batch(&snap, paths, true, None)?;
+        let mut guard = self.state.write().map_err(|_| IngestError::LockPoisoned)?;
+        guard.commit_prepared_batch(prepared)
+    }
 }
 
 #[cfg(test)]
@@ -746,5 +915,53 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_search_completes_under_100ms_during_active_ingest() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Instant;
+
+        let ws_dir = tempfile::tempdir().expect("ws");
+        let idx_dir = tempfile::tempdir().expect("idx");
+        std::fs::write(
+            ws_dir.path().join("seed.md"),
+            "Rumus termodinamika entropi awal",
+        )
+        .expect("seed");
+
+        let catalog = Arc::new(ConcurrentCatalog::open_or_create(idx_dir.path()).expect("open"));
+        catalog.ingest_directory(ws_dir.path()).expect("seed ingest");
+
+        let locked_file = ws_dir.path().join("busy.txt");
+        std::fs::write(&locked_file, "sedang dikunci aplikasi lain").expect("busy");
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .expect("lock");
+
+        let bg_cat = Arc::clone(&catalog);
+        let root_path = ws_dir.path().to_path_buf();
+        let bg = std::thread::spawn(move || bg_cat.ingest_directory(&root_path).expect("bg ingest"));
+
+        std::thread::sleep(Duration::from_millis(150));
+
+        let t0 = Instant::now();
+        let res = catalog.search("termodinamika", 5).expect("concurrent search");
+        let st = catalog.status().expect("concurrent status");
+        let elapsed = t0.elapsed();
+
+        drop(exclusive);
+        bg.join().expect("join bg");
+
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(st.live_documents, 1);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "search/status blocked for {elapsed:?} during active ingest!"
+        );
     }
 }

@@ -22,6 +22,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   background: var(--bg-canvas);
   color: var(--fg-primary);
@@ -147,6 +151,11 @@ body {
 
 .q-btn:active {
   transform: translateY(1px);
+}
+
+.q-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .q-mobile-tabs {

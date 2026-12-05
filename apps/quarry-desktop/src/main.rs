@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use quarry_core::engine::SearchResponse;
-use quarry_ingest::catalog::{CatalogStatus, IndexCatalog};
+use quarry_ingest::catalog::{CatalogStatus, ConcurrentCatalog};
 use quarry_ingest::watcher::FolderWatcher;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -14,30 +14,28 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct AppState {
-    catalog: Arc<Mutex<IndexCatalog>>,
+    catalog: Arc<ConcurrentCatalog>,
     watcher: Mutex<Option<FolderWatcher>>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_query(
     state: State<'_, AppState>,
     query: String,
     limit: usize,
 ) -> Result<SearchResponse, String> {
-    let guard = state.catalog.lock().map_err(|e| e.to_string())?;
-    guard.search(&query, limit).map_err(|e| e.to_string())
+    state.catalog.search(&query, limit).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_catalog_status(state: State<'_, AppState>) -> Result<CatalogStatus, String> {
-    let guard = state.catalog.lock().map_err(|e| e.to_string())?;
-    Ok(guard.status())
+    state.catalog.status().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_document_text(state: State<'_, AppState>, external_id: String) -> Result<String, String> {
-    let guard = state.catalog.lock().map_err(|e| e.to_string())?;
-    guard
+    state
+        .catalog
         .get_document_text(&external_id)
         .map_err(|e| e.to_string())
         .map(|opt| opt.unwrap_or_default())
@@ -50,7 +48,11 @@ async fn add_workspace_folder(
 ) -> Result<Option<CatalogStatus>, String> {
     let app_dialog = app.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
-        app_dialog.dialog().file().blocking_pick_folder()
+        let mut builder = app_dialog.dialog().file();
+        if let Some(win) = app_dialog.get_webview_window("main") {
+            builder = builder.set_parent(&win);
+        }
+        builder.blocking_pick_folder()
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -62,11 +64,10 @@ async fn add_workspace_folder(
     let catalog_arc = Arc::clone(&state.catalog);
     let catalog_ingest = Arc::clone(&catalog_arc);
     let status = tauri::async_runtime::spawn_blocking(move || -> Result<CatalogStatus, String> {
-        let mut guard = catalog_ingest.lock().map_err(|e| e.to_string())?;
-        guard
+        catalog_ingest
             .ingest_directory(&folder_path)
             .map_err(|e| e.to_string())?;
-        Ok(guard.status())
+        catalog_ingest.status().map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -89,7 +90,7 @@ fn validate_target_exists(path: &str) -> Result<String, String> {
     Ok(win_path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_target_path(path: String, reveal: bool) -> Result<(), String> {
     let win_path = validate_target_exists(&path)?;
     #[cfg(windows)]
@@ -146,19 +147,13 @@ fn default_index_dir() -> PathBuf {
 
 fn main() {
     let idx_dir = default_index_dir();
-    let catalog = Arc::new(Mutex::new(
-        IndexCatalog::open_or_create(&idx_dir)
+    let catalog = Arc::new(
+        ConcurrentCatalog::open_or_create(&idx_dir)
             .expect("failed to initialize Quarry index directory"),
-    ));
+    );
     let initial_roots: Vec<PathBuf> = catalog
-        .lock()
-        .map(|g| {
-            g.status()
-                .watched_roots
-                .into_iter()
-                .map(PathBuf::from)
-                .collect()
-        })
+        .status()
+        .map(|s| s.watched_roots.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default();
     let initial_watcher = if initial_roots.is_empty() {
         None

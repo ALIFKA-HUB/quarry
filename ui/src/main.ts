@@ -261,7 +261,10 @@ async function bootstrap() {
     btn.type = "button";
     btn.textContent = "Add Folder";
     btn.onclick = async () => {
+      if (btn.disabled) return;
       showFault(null);
+      btn.disabled = true;
+      btn.textContent = "Indexing...";
       setProgress(0.35);
       try {
         const updated = await backend.addFolder!();
@@ -274,6 +277,8 @@ async function bootstrap() {
       } catch (err) {
         showFault(`Folder indexing failed: ${String(err)}`);
       } finally {
+        btn.disabled = false;
+        btn.textContent = "Add Folder";
         setTimeout(() => setProgress(null), 180);
       }
     };
