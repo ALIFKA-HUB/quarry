@@ -369,5 +369,22 @@ mod tests {
             extract_path(&exe_file),
             ExtractOutcome::Skipped(SkipReason::UnsupportedExtension)
         ));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_path = dir.path().join("locked.txt");
+            std::fs::write(&locked_path, "exclusive content").expect("write locked");
+            let _exclusive = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_path)
+                .expect("open exclusively");
+            assert!(matches!(
+                extract_path(&locked_path),
+                ExtractOutcome::Skipped(SkipReason::Locked)
+            ));
+        }
     }
 }
