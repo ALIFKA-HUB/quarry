@@ -94,23 +94,39 @@ pub struct SearchIndex {
     segments: Vec<MountedSegment>,
 }
 
-struct StepTimer {
+struct ClockTimer {
+    now_us: Option<fn() -> u64>,
+    start_us: u64,
     #[cfg(not(target_arch = "wasm32"))]
-    started: std::time::Instant,
+    started: Option<std::time::Instant>,
 }
 
-impl StepTimer {
-    fn start() -> Self {
-        Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            started: std::time::Instant::now(),
+impl ClockTimer {
+    fn start(now_us: Option<fn() -> u64>) -> Self {
+        if let Some(f) = now_us {
+            Self {
+                now_us: Some(f),
+                start_us: f(),
+                #[cfg(not(target_arch = "wasm32"))]
+                started: None,
+            }
+        } else {
+            Self {
+                now_us: None,
+                start_us: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                started: Some(std::time::Instant::now()),
+            }
         }
     }
 
     fn elapsed_us(&self) -> u64 {
+        if let Some(f) = self.now_us {
+            return f().saturating_sub(self.start_us);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.started.elapsed().as_micros() as u64
+            self.started.map_or(0, |s| s.elapsed().as_micros() as u64)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -166,8 +182,26 @@ impl SearchIndex {
     }
 
     pub fn search(&self, raw_query: &str, limit: usize) -> Result<SearchResponse> {
-        let total_timer = StepTimer::start();
-        let t_parse = StepTimer::start();
+        self.search_internal(raw_query, limit, None)
+    }
+
+    pub fn search_with_clock(
+        &self,
+        raw_query: &str,
+        limit: usize,
+        now_us: fn() -> u64,
+    ) -> Result<SearchResponse> {
+        self.search_internal(raw_query, limit, Some(now_us))
+    }
+
+    fn search_internal(
+        &self,
+        raw_query: &str,
+        limit: usize,
+        now_us: Option<fn() -> u64>,
+    ) -> Result<SearchResponse> {
+        let total_timer = ClockTimer::start(now_us);
+        let t_parse = ClockTimer::start(now_us);
         let ast = parse_query(raw_query);
         let parse_us = t_parse.elapsed_us();
 
@@ -209,7 +243,7 @@ impl SearchIndex {
         }
 
         // Lookup terms + fuzzy fallback
-        let t_lookup = StepTimer::start();
+        let t_lookup = ClockTimer::start(now_us);
         let mut expansions = Vec::new();
         let mut resolved_terms: Vec<ResolvedTerm> = Vec::new();
         let mut highlight_terms: HashSet<String> = HashSet::new();
@@ -265,9 +299,12 @@ impl SearchIndex {
                 }
                 let mut sorted_cands: Vec<(String, u8)> = best_cands.into_iter().collect();
                 sorted_cands.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                sorted_cands.truncate(3);
 
+                let mut live_added = 0_usize;
                 for (cand, dist) in sorted_cands {
+                    if live_added >= 3 {
+                        break;
+                    }
                     let mut f_hits = Vec::new();
                     for (s_idx, seg) in self.segments.iter().enumerate() {
                         let plist = if need_positions {
@@ -283,6 +320,7 @@ impl SearchIndex {
                     }
                     let df = f_hits.len() as u32;
                     if df > 0 {
+                        live_added += 1;
                         has_fuzzy_expansion = true;
                         highlight_terms.insert(cand.clone());
                         expansions.push(TokenExpansion {
@@ -315,7 +353,7 @@ impl SearchIndex {
         let lookup_us = t_lookup.elapsed_us();
 
         // Scoring
-        let t_score = StepTimer::start();
+        let t_score = ClockTimer::start(now_us);
         let mut doc_scores: HashMap<(usize, u32), DocScoreAcc> = HashMap::new();
         let mut seen_per_qterm: HashSet<(usize, usize, u32)> = if has_fuzzy_expansion {
             HashSet::new()
@@ -333,10 +371,13 @@ impl SearchIndex {
                 if !excluded_docs.is_empty() && excluded_docs.contains(&doc_key) {
                     continue;
                 }
-                if has_fuzzy_expansion && !seen_per_qterm.insert((resolved.query_idx, *s_idx, p.doc_id)) {
+                if has_fuzzy_expansion
+                    && !seen_per_qterm.insert((resolved.query_idx, *s_idx, p.doc_id))
+                {
                     continue;
                 }
-                let (token_len, ext, path) = self.segments[*s_idx].reader.doc_filter_info(p.doc_id)?;
+                let (token_len, ext, path) =
+                    self.segments[*s_idx].reader.doc_filter_info(p.doc_id)?;
                 if !passes_filters(ext, path, &ast) {
                     continue;
                 }
@@ -412,14 +453,18 @@ impl SearchIndex {
         let scoring_us = t_score.elapsed_us();
 
         // Snippet extraction on top hits only
-        let t_snip = StepTimer::start();
+        let t_snip = ClockTimer::start(now_us);
         let mut hits = Vec::with_capacity(ranked.len());
         for ((s_idx, doc_id), breakdown) in ranked {
             let reader = &self.segments[s_idx].reader;
             let meta = reader.doc_meta(doc_id)?;
             let full_text = reader.doc_text(doc_id)?;
-            let (snippet, highlights, match_byte_off) =
-                build_snippet(&full_text, is_code_extension(&meta.ext), &highlight_terms);
+            let (snippet, highlights, match_byte_off) = build_snippet(
+                &full_text,
+                is_code_extension(&meta.ext),
+                &highlight_terms,
+                &ast.phrases,
+            );
             let (page_or_line, is_page) = if !meta.page_breaks.is_empty() {
                 let page = meta
                     .page_breaks
@@ -506,7 +551,9 @@ impl SearchIndex {
                 {
                     continue;
                 }
-                if !(0..term_lists.len()).all(|k| k == smallest_idx || term_lists[k].contains_key(&doc_id)) {
+                if !(0..term_lists.len())
+                    .all(|k| k == smallest_idx || term_lists[k].contains_key(&doc_id))
+                {
                     continue;
                 }
                 let (_, ext, path) = seg.reader.doc_filter_info(doc_id)?;
@@ -517,9 +564,7 @@ impl SearchIndex {
                 let matched = first_positions.iter().any(|&start_pos| {
                     (1..term_lists.len()).all(|offset| {
                         term_lists[offset].get(&doc_id).is_some_and(|pos_vec| {
-                            pos_vec
-                                .binary_search(&(start_pos + offset as u32))
-                                .is_ok()
+                            pos_vec.binary_search(&(start_pos + offset as u32)).is_ok()
                         })
                     })
                 });
@@ -543,7 +588,11 @@ fn contains_path_ignore_case(haystack: &str, needle: &str) -> bool {
     }
     h.windows(n.len()).any(|win| {
         win.iter().zip(n.iter()).all(|(&a, &b)| {
-            let a_norm = if a == b'\\' { b'/' } else { a.to_ascii_lowercase() };
+            let a_norm = if a == b'\\' {
+                b'/'
+            } else {
+                a.to_ascii_lowercase()
+            };
             a_norm == b
         })
     })
@@ -603,6 +652,7 @@ fn build_snippet(
     text: &str,
     is_code: bool,
     highlight_terms: &HashSet<String>,
+    phrases: &[Vec<String>],
 ) -> (String, Vec<HighlightSpan>, usize) {
     if text.is_empty() {
         return (String::new(), Vec::new(), 0);
@@ -613,7 +663,79 @@ fn build_snippet(
         .filter(|t| highlight_terms.contains(&t.text))
         .collect();
 
-    let anchor_byte = matched_tokens.first().map_or(0, |t| t.byte_start);
+    let phrase_anchor = phrases.iter().find_map(|phrase| {
+        if phrase.is_empty() {
+            return None;
+        }
+        if phrase.len() == 1 {
+            return tokens
+                .iter()
+                .find(|t| t.text == phrase[0])
+                .map(|t| t.byte_start);
+        }
+        // Match consecutive token positions matching phrase[0..]
+        for (i, tok) in tokens.iter().enumerate() {
+            if tok.text != phrase[0] {
+                continue;
+            }
+            let base_pos = tok.position;
+            let mut matched = true;
+            let mut scan = i + 1;
+            for (offset, expected) in phrase.iter().enumerate().skip(1) {
+                let target_pos = base_pos + offset as u32;
+                while scan < tokens.len() && tokens[scan].position < target_pos {
+                    scan += 1;
+                }
+                let mut found_at_pos = false;
+                let mut probe = scan;
+                while probe < tokens.len() && tokens[probe].position == target_pos {
+                    if &tokens[probe].text == expected {
+                        found_at_pos = true;
+                        break;
+                    }
+                    probe += 1;
+                }
+                if !found_at_pos {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some(tok.byte_start);
+            }
+        }
+        None
+    });
+
+    let anchor_byte = phrase_anchor.unwrap_or_else(|| {
+        if matched_tokens.len() <= 1 || highlight_terms.len() <= 1 {
+            return matched_tokens.first().map_or(0, |t| t.byte_start);
+        }
+        // Pick the earliest 160-byte window covering the highest number of distinct matched terms
+        let mut best_distinct = 0_usize;
+        let mut best_anchor = matched_tokens[0].byte_start;
+        let mut right = 0_usize;
+        for (left, left_tok) in matched_tokens.iter().enumerate() {
+            while right < matched_tokens.len()
+                && matched_tokens[right].byte_start <= left_tok.byte_start + 160
+            {
+                right += 1;
+            }
+            let distinct = matched_tokens[left..right]
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<HashSet<_>>()
+                .len();
+            if distinct > best_distinct {
+                best_distinct = distinct;
+                best_anchor = left_tok.byte_start;
+                if best_distinct >= highlight_terms.len() {
+                    break;
+                }
+            }
+        }
+        best_anchor
+    });
     let raw_start = floor_char_boundary(text, anchor_byte.saturating_sub(60));
     let raw_end = ceil_char_boundary(text, (anchor_byte + 140).min(text.len()));
     let slice = &text[raw_start..raw_end];
@@ -664,7 +786,8 @@ mod tests {
             modified_unix: 100,
             byte_size: 500,
             page_breaks: vec![(0, 1), (10, 14)],
-            text: "Bab 1.\n\nRumus hukum termodinamika kedua menyatakan entropi selalu naik.".into(),
+            text: "Bab 1.\n\nRumus hukum termodinamika kedua menyatakan entropi selalu naik."
+                .into(),
         });
         b.add_document(DocumentInput {
             external_id: "2".into(),
@@ -691,7 +814,9 @@ mod tests {
         assert!(!res.hits[0].highlights.is_empty());
 
         // Exact phrase eliminates doc 2
-        let phrase_res = index.search(r#""hukum termodinamika""#, 10).expect("phrase");
+        let phrase_res = index
+            .search(r#""hukum termodinamika""#, 10)
+            .expect("phrase");
         assert_eq!(phrase_res.hits.len(), 1);
         assert_eq!(phrase_res.hits[0].external_id, "1");
     }
@@ -777,5 +902,84 @@ mod tests {
             idx2.get_document_text("d1").expect("doc text"),
             Some("Hukum kedua tentang entropi alam.".to_string())
         );
+    }
+
+    #[test]
+    fn anchors_phrase_snippet_on_actual_page_and_skips_dead_fuzzy_candidates() {
+        let mut b = SegmentBuilder::new();
+        let p1 = "Hukum adalah aturan tertulis dalam masyarakat luas.\n".to_string();
+        let padding = "kata pengisi tambahan ".repeat(12);
+        let p14_offset = p1.len() + padding.len();
+        let full = format!("{p1}{padding}Hukum termodinamika menjelaskan entropi.");
+        b.add_document(DocumentInput {
+            external_id: "pdf1".into(),
+            path: "kuliah/fisika.pdf".into(),
+            ext: "pdf".into(),
+            modified_unix: 10,
+            byte_size: full.len() as u64,
+            page_breaks: vec![(0, 1), (p14_offset as u32, 14)],
+            text: full,
+        });
+        // Add 3 tombstoned fuzzy candidates + 1 live fuzzy candidate for "entropi"
+        b.add_document(DocumentInput {
+            external_id: "dead1".into(),
+            path: "a.txt".into(),
+            ext: "txt".into(),
+            modified_unix: 10,
+            byte_size: 10,
+            page_breaks: vec![],
+            text: "antropi".into(),
+        });
+        b.add_document(DocumentInput {
+            external_id: "dead2".into(),
+            path: "b.txt".into(),
+            ext: "txt".into(),
+            modified_unix: 10,
+            byte_size: 10,
+            page_breaks: vec![],
+            text: "bntropi".into(),
+        });
+        b.add_document(DocumentInput {
+            external_id: "dead3".into(),
+            path: "c.txt".into(),
+            ext: "txt".into(),
+            modified_unix: 10,
+            byte_size: 10,
+            page_breaks: vec![],
+            text: "cntropi".into(),
+        });
+
+        let raw = b.build_bytes();
+        let reader = SegmentReader::open(Arc::new(raw)).expect("open");
+        let mut bm = TombstoneBitmap::new();
+        bm.mark_deleted(1);
+        bm.mark_deleted(2);
+        bm.mark_deleted(3);
+
+        let mut idx = SearchIndex::new();
+        idx.add_segment("s0".into(), reader, bm);
+
+        let phrase_res = idx
+            .search(r#""hukum termodinamika""#, 10)
+            .expect("phrase search");
+        assert_eq!(phrase_res.hits.len(), 1);
+        assert_eq!(phrase_res.hits[0].page_or_line, 14);
+        assert!(phrase_res.hits[0].snippet.contains("termodinamika"));
+
+        // Fuzzy query "entropis" -> even with dead candidates, live "entropi" is found
+        let fuzzy_res = idx.search("entropis", 10).expect("fuzzy");
+        assert_eq!(fuzzy_res.hits.len(), 1);
+        assert_eq!(fuzzy_res.hits[0].external_id, "pdf1");
+
+        // Clock callback populates timing breakdown
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn fake_clock() -> u64 {
+            TICK.fetch_add(10, std::sync::atomic::Ordering::Relaxed)
+        }
+        let timed = idx
+            .search_with_clock("termodinamika", 5, fake_clock)
+            .expect("clocked");
+        assert!(timed.explain.total_us > 0);
+        assert!(timed.explain.lookup_us > 0);
     }
 }

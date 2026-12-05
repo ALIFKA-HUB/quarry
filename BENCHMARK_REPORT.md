@@ -3,9 +3,9 @@
 | Metric | Measured Value |
 |---|---|
 | **Corpus Size** | `10000` documents (`8.22 MiB` raw UTF-8 text & code) |
-| **Indexing Time** | `2.09 s` (`4786 docs/sec`, `3.93 MiB/sec`) |
+| **Indexing Time** | `1.77 s` (`5643 docs/sec`, `4.64 MiB/sec`) |
 | **Index Footprint (`.qseg`)** | `10.17 MiB` (`123.7%` of raw corpus including LZ4 snippet store) |
-| **Query Latency `p50`** | `3.43 ms` |
-| **Query Latency `p95`** | `8.61 ms` |
-| **Query Latency `p99`** | `12.97 ms` (Target: `< 15.00 ms`) |
+| **Query Latency `p50`** | `2.80 ms` |
+| **Query Latency `p95`** | `5.37 ms` |
+| **Query Latency `p99`** | `5.60 ms` (Target: `< 15.00 ms`) |
 | **CRC32 Crash-Truncation Guard** | `Verified (Corrupt tail rejected)` |

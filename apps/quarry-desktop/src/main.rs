@@ -122,9 +122,14 @@ fn hide_launcher(app: AppHandle) {
 
 fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        if win.is_visible().unwrap_or(false) {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        if visible && !minimized {
             let _ = win.hide();
         } else {
+            if minimized {
+                let _ = win.unminimize();
+            }
             let _ = win.show();
             let _ = win.set_focus();
         }
@@ -142,11 +147,18 @@ fn default_index_dir() -> PathBuf {
 fn main() {
     let idx_dir = default_index_dir();
     let catalog = Arc::new(Mutex::new(
-        IndexCatalog::open_or_create(&idx_dir).expect("failed to initialize Quarry index directory"),
+        IndexCatalog::open_or_create(&idx_dir)
+            .expect("failed to initialize Quarry index directory"),
     ));
     let initial_roots: Vec<PathBuf> = catalog
         .lock()
-        .map(|g| g.status().watched_roots.into_iter().map(PathBuf::from).collect())
+        .map(|g| {
+            g.status()
+                .watched_roots
+                .into_iter()
+                .map(PathBuf::from)
+                .collect()
+        })
         .unwrap_or_default();
     let initial_watcher = if initial_roots.is_empty() {
         None
@@ -172,9 +184,12 @@ fn main() {
                 .build(),
         )
         .setup(move |app| {
-            let _ = app.global_shortcut().register(shortcut);
+            if let Err(err) = app.global_shortcut().register(shortcut) {
+                eprintln!("warning: failed to register Alt+Space global shortcut: {err}");
+            }
 
-            let show_i = MenuItem::with_id(app, "show", "Show Quarry (Alt+Space)", true, None::<&str>)?;
+            let show_i =
+                MenuItem::with_id(app, "show", "Show Quarry (Alt+Space)", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit Quarry", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 

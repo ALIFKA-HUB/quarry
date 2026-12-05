@@ -57,26 +57,22 @@ impl WasmQuarryEngine {
     pub fn add_documents_json(&mut self, docs_json: &str) -> Result<u32, JsValue> {
         let inputs = parse_browser_files_json(docs_json).map_err(|e| JsValue::from_str(&e))?;
         let count = inputs.len() as u32;
-        self.mount_docs(inputs)
-            .map_err(|e| JsValue::from_str(&e))?;
+        self.mount_docs(inputs).map_err(|e| JsValue::from_str(&e))?;
         Ok(count)
     }
 
     pub fn search_json(&self, query: &str, limit: usize) -> Result<String, JsValue> {
         #[cfg(target_arch = "wasm32")]
-        let t0 = js_sys::Date::now();
+        let res = self
+            .index
+            .search_with_clock(query, limit, wasm_now_us)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
-        let mut res = self
+        #[cfg(not(target_arch = "wasm32"))]
+        let res = self
             .index
             .search(query, limit)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let elapsed_us = ((js_sys::Date::now() - t0) * 1000.0).max(1.0) as u64;
-            res.explain.total_us = elapsed_us;
-        }
 
         serde_json::to_string(&res).map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -106,6 +102,23 @@ impl WasmQuarryEngine {
             .add_segment(seg_id, reader, TombstoneBitmap::new());
         Ok(())
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_now_us() -> u64 {
+    let global = js_sys::global();
+    if let Ok(perf) = js_sys::Reflect::get(&global, &JsValue::from_str("performance")) {
+        if let Ok(now_val) = js_sys::Reflect::get(&perf, &JsValue::from_str("now")) {
+            if let Some(now_fn) = now_val.dyn_ref::<js_sys::Function>() {
+                if let Ok(ms_val) = now_fn.call0(&perf) {
+                    if let Some(ms) = ms_val.as_f64() {
+                        return (ms * 1000.0).max(0.0) as u64;
+                    }
+                }
+            }
+        }
+    }
+    (js_sys::Date::now() * 1000.0).max(0.0) as u64
 }
 
 fn starter_corpus() -> Vec<DocumentInput> {

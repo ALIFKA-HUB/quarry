@@ -18,13 +18,17 @@ impl FolderWatcher {
     pub fn start(roots: &[PathBuf], catalog: Arc<Mutex<IndexCatalog>>) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<PathBuf>();
 
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res {
-                for path in event.paths {
-                    let _ = tx.send(path);
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(event) = res {
+                    if matches!(event.kind, notify::EventKind::Access(_)) {
+                        return;
+                    }
+                    for path in event.paths {
+                        let _ = tx.send(path);
+                    }
                 }
-            }
-        })?;
+            })?;
 
         for root in roots {
             if Path::new(root).exists() {
@@ -78,9 +82,8 @@ mod tests {
             IndexCatalog::open_or_create(idx_dir.path()).expect("open"),
         ));
 
-        let _watcher =
-            FolderWatcher::start(&[ws_dir.path().to_path_buf()], Arc::clone(&catalog))
-                .expect("start watcher");
+        let _watcher = FolderWatcher::start(&[ws_dir.path().to_path_buf()], Arc::clone(&catalog))
+            .expect("start watcher");
 
         std::fs::write(
             ws_dir.path().join("live_watch.md"),
@@ -92,12 +95,7 @@ mod tests {
         for _ in 0..30 {
             thread::sleep(Duration::from_millis(100));
             if let Ok(guard) = catalog.lock() {
-                if !guard
-                    .search("debounce", 5)
-                    .expect("search")
-                    .hits
-                    .is_empty()
-                {
+                if !guard.search("debounce", 5).expect("search").hits.is_empty() {
                     found = true;
                     break;
                 }

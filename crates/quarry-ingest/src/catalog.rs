@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ignore::gitignore::Gitignore;
 use ignore::WalkBuilder;
 use quarry_core::engine::{SearchIndex, SearchResponse};
 use quarry_core::segment::{DocumentInput, SegmentBuilder, SegmentReader};
@@ -11,7 +12,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::extract::{extract_path, is_supported_extension, ExtractOutcome, ExtractedDoc, SkipReason};
+use crate::extract::{
+    extract_path, is_supported_extension, ExtractOutcome, ExtractedDoc, SkipReason,
+};
 use crate::mmap::MmapSource;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -127,12 +130,13 @@ impl IndexCatalog {
     }
 
     pub fn ingest_directory(&mut self, root: &Path) -> Result<IngestReport> {
-        let norm_root = root
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string();
-        if !self.manifest.watched_roots.contains(&norm_root) {
+        let norm_root = normalize_path_str(root);
+        if !self
+            .manifest
+            .watched_roots
+            .iter()
+            .any(|r| path_eq(r, &norm_root))
+        {
             self.manifest.watched_roots.push(norm_root.clone());
         }
 
@@ -141,7 +145,11 @@ impl IndexCatalog {
             .hidden(true)
             .git_ignore(true)
             .git_global(true)
+            .require_git(false)
             .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
                 let name = entry.file_name().to_string_lossy();
                 !matches!(name.as_ref(), "node_modules" | "target" | ".git" | "dist")
             })
@@ -160,28 +168,66 @@ impl IndexCatalog {
         }
 
         // Catch files under `root` that were deleted while offline
-        let root_prefix = format!("{norm_root}/");
         for known_key in self.manifest.doc_map.keys() {
-            if known_key.starts_with(&root_prefix) && !Path::new(known_key).exists() {
+            if path_starts_with_dir(known_key, &norm_root) && !Path::new(known_key).exists() {
                 candidate_paths.push(PathBuf::from(known_key));
             }
         }
 
-        self.apply_paths_batch(&candidate_paths)
+        self.apply_paths_internal(&candidate_paths, false)
     }
 
     pub fn apply_paths_batch(&mut self, paths: &[PathBuf]) -> Result<IngestReport> {
+        self.apply_paths_internal(paths, true)
+    }
+
+    fn apply_paths_internal(
+        &mut self,
+        paths: &[PathBuf],
+        apply_ignore_rules: bool,
+    ) -> Result<IngestReport> {
         let mut report = IngestReport::default();
         let mut to_extract = Vec::new();
         let mut dirty_segments: HashSet<String> = HashSet::new();
+        let mut gitignore_cache: HashMap<PathBuf, Option<Gitignore>> = HashMap::new();
 
         for p in paths {
-            let key = p.to_string_lossy().replace('\\', "/");
+            let key = normalize_path_str(p);
             if !p.exists() {
                 if self.mark_path_deleted_deferred(&key, &mut dirty_segments) {
                     report.removed_files += 1;
+                } else {
+                    let child_keys: Vec<String> = self
+                        .manifest
+                        .doc_map
+                        .keys()
+                        .filter(|k| path_starts_with_dir(k, &key))
+                        .cloned()
+                        .collect();
+                    for ck in child_keys {
+                        if self.mark_path_deleted_deferred(&ck, &mut dirty_segments) {
+                            report.removed_files += 1;
+                        }
+                    }
                 }
                 continue;
+            }
+            if apply_ignore_rules {
+                if p.is_dir() {
+                    continue;
+                }
+                if is_ignored_relative_path(p, &self.manifest.watched_roots)
+                    || is_gitignored_cached(p, &self.manifest.watched_roots, &mut gitignore_cache)
+                {
+                    continue;
+                }
+                if !p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(is_supported_extension)
+                {
+                    continue;
+                }
             }
             if let Ok(meta) = std::fs::metadata(p) {
                 let mod_unix = meta
@@ -239,13 +285,13 @@ impl IndexCatalog {
             let mut pending_entries = Vec::new();
 
             for doc in docs_ready {
-                let _ = self.mark_path_deleted_deferred(&doc.path_str, &mut dirty_segments);
-                let key = doc.path_str.clone();
+                let key = normalize_path_str(Path::new(&doc.path_str));
+                let _ = self.mark_path_deleted_deferred(&key, &mut dirty_segments);
                 let mod_unix = doc.modified_unix;
                 let byte_size = doc.byte_size;
                 let doc_id = builder.add_document(DocumentInput {
                     external_id: key.clone(),
-                    path: doc.path_str,
+                    path: key.clone(),
                     ext: doc.ext,
                     modified_unix: mod_unix,
                     byte_size,
@@ -319,7 +365,8 @@ impl IndexCatalog {
         let reader = SegmentReader::open(Arc::new(mmap))?;
         let bm = TombstoneBitmap::new();
         self.tombstones.insert(seg_id.to_string(), bm.clone());
-        self.search_index.add_segment(seg_id.to_string(), reader, bm);
+        self.search_index
+            .add_segment(seg_id.to_string(), reader, bm);
         Ok(())
     }
 
@@ -404,6 +451,104 @@ impl IndexCatalog {
         let raw = serde_json::to_vec_pretty(&self.manifest)?;
         atomic_write(&self.index_dir.join("manifest.json"), &raw)
     }
+}
+
+fn normalize_path_str(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    stripped.trim_end_matches('/').to_string()
+}
+
+fn path_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_starts_with_dir(path: &str, dir: &str) -> bool {
+    if dir.is_empty() || path.len() <= dir.len() {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.get(dir.len()) != Some(&b'/') {
+        return false;
+    }
+    path_eq(&path[..dir.len()], dir)
+}
+
+fn is_ignored_relative_path(path: &Path, watched_roots: &[String]) -> bool {
+    let norm = normalize_path_str(path);
+    let best_root = watched_roots
+        .iter()
+        .filter(|r| path_starts_with_dir(&norm, r))
+        .max_by_key(|r| r.len());
+
+    let rel = if let Some(root) = best_root {
+        &norm[root.len() + 1..]
+    } else {
+        norm.as_str()
+    };
+
+    rel.split('/').any(|comp| {
+        matches!(comp, "node_modules" | "target" | ".git" | "dist")
+            || (best_root.is_some() && comp.starts_with('.'))
+    })
+}
+
+fn is_gitignored_cached(
+    path: &Path,
+    watched_roots: &[String],
+    cache: &mut HashMap<PathBuf, Option<Gitignore>>,
+) -> bool {
+    let norm = normalize_path_str(path);
+    let best_root = watched_roots
+        .iter()
+        .filter(|r| path_starts_with_dir(&norm, r))
+        .max_by_key(|r| r.len())
+        .map(PathBuf::from);
+
+    let Some(mut cur) = path.parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let is_dir = path.is_dir();
+
+    loop {
+        let gi_opt = cache.entry(cur.clone()).or_insert_with(|| {
+            let gi_path = cur.join(".gitignore");
+            if gi_path.exists() {
+                let (gi, _) = Gitignore::new(&gi_path);
+                Some(gi)
+            } else {
+                None
+            }
+        });
+        if let Some(gi) = gi_opt {
+            let matched = gi.matched_path_or_any_parents(path, is_dir);
+            if matched.is_ignore() {
+                return true;
+            }
+            if matched.is_whitelist() {
+                return false;
+            }
+        }
+        if let Some(ref root) = best_root {
+            if path_eq(&normalize_path_str(&cur), &normalize_path_str(root)) {
+                break;
+            }
+        } else {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+    false
 }
 
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
@@ -519,5 +664,87 @@ mod tests {
         let recovered = IndexCatalog::open_or_create(idx_dir.path()).expect("reopen safely");
         assert_eq!(recovered.status().active_segments, 0);
         assert_eq!(recovered.status().live_documents, 0);
+    }
+
+    #[test]
+    fn batch_watch_filters_ignored_paths_directories_and_retries_locked_file() {
+        let ws_dir = tempfile::tempdir().expect("ws");
+        let idx_dir = tempfile::tempdir().expect("idx");
+        std::fs::write(ws_dir.path().join(".gitignore"), "ignored_watch.md\n").expect("gi");
+
+        let mut cat = IndexCatalog::open_or_create(idx_dir.path()).expect("open");
+        cat.ingest_directory(ws_dir.path()).expect("initial ingest");
+
+        let nm_dir = ws_dir.path().join("node_modules/pkg");
+        std::fs::create_dir_all(&nm_dir).expect("nm");
+        let nm_file = nm_dir.join("index.js");
+        std::fs::write(&nm_file, "secretWatchNodeModules").expect("nm js");
+
+        let gi_file = ws_dir.path().join("ignored_watch.md");
+        std::fs::write(&gi_file, "secretWatchGitIgnored").expect("gi md");
+
+        let sub_dir = ws_dir.path().join("subdir");
+        std::fs::create_dir_all(&sub_dir).expect("sub");
+        let valid_file = sub_dir.join("note.md");
+        std::fs::write(&valid_file, "validWatchedContent").expect("valid");
+
+        // Directory event, ignored node_modules, and .gitignore file must NOT be indexed or marked corrupted
+        let rep = cat
+            .apply_paths_batch(&[sub_dir.clone(), nm_file, gi_file, valid_file.clone()])
+            .expect("batch");
+        assert_eq!(rep.indexed_files, 1);
+        assert!(cat.status().skipped_counts.is_empty());
+        assert!(cat
+            .search("secretWatchNodeModules", 5)
+            .expect("s")
+            .hits
+            .is_empty());
+        assert!(cat
+            .search("secretWatchGitIgnored", 5)
+            .expect("s")
+            .hits
+            .is_empty());
+        assert_eq!(
+            cat.search("validWatchedContent", 5).expect("s").hits.len(),
+            1
+        );
+
+        // Removing parent directory cleans indexed children
+        std::fs::remove_dir_all(&sub_dir).expect("rm sub");
+        let rep_rm = cat.apply_paths_batch(&[sub_dir]).expect("rm dir");
+        assert_eq!(rep_rm.removed_files, 1);
+        assert!(cat
+            .search("validWatchedContent", 5)
+            .expect("gone")
+            .hits
+            .is_empty());
+
+        // Windows 3000ms lock-retry recovery test
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = ws_dir.path().join("retried.txt");
+            std::fs::write(&locked, "recoveredAfterLockRelease").expect("write locked");
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked)
+                .expect("exclusive lock");
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(handle);
+            });
+            let rep_lock = cat.apply_paths_batch(&[locked]).expect("lock retry batch");
+            releaser.join().expect("join");
+            assert_eq!(rep_lock.indexed_files, 1);
+            assert_eq!(
+                cat.search("recoveredAfterLockRelease", 5)
+                    .expect("found")
+                    .hits
+                    .len(),
+                1
+            );
+        }
     }
 }

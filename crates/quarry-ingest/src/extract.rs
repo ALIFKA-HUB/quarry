@@ -41,9 +41,29 @@ pub enum ExtractOutcome {
 pub fn is_supported_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "txt" | "md" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "html" | "css" | "json"
-            | "toml" | "yaml" | "yml" | "csv" | "c" | "cpp" | "h" | "hpp" | "java" | "go"
-            | "pdf" | "docx"
+        "txt"
+            | "md"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "html"
+            | "css"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "csv"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "java"
+            | "go"
+            | "pdf"
+            | "docx"
     )
 }
 
@@ -163,9 +183,20 @@ fn extract_docx_bytes(
     let Ok(mut xml_file) = archive.by_name("word/document.xml") else {
         return ExtractOutcome::Skipped(SkipReason::Corrupted);
     };
+    if xml_file.size() > MAX_FILE_BYTES {
+        return ExtractOutcome::Skipped(SkipReason::BinaryOrOversized);
+    }
     let mut xml_str = String::new();
-    if xml_file.read_to_string(&mut xml_str).is_err() {
+    if xml_file
+        .by_ref()
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut xml_str)
+        .is_err()
+    {
         return ExtractOutcome::Skipped(SkipReason::Corrupted);
+    }
+    if xml_str.len() as u64 > MAX_FILE_BYTES {
+        return ExtractOutcome::Skipped(SkipReason::BinaryOrOversized);
     }
 
     let mut reader = Reader::from_str(&xml_str);
@@ -178,6 +209,14 @@ fn extract_docx_bytes(
                 let name = e.name();
                 if name.as_ref() == b"w:t" {
                     in_wt = true;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = e.name();
+                if name.as_ref() == b"w:tab" {
+                    out.push(' ');
+                } else if name.as_ref() == b"w:br" || name.as_ref() == b"w:cr" {
+                    out.push('\n');
                 }
             }
             Ok(Event::End(e)) => {
@@ -223,17 +262,27 @@ fn extract_pdf_bytes(
     if raw.windows(8).any(|w| w == b"/Encrypt") {
         return ExtractOutcome::Skipped(SkipReason::Encrypted);
     }
-    let extracted = catch_unwind(AssertUnwindSafe(|| pdf_extract::extract_text_from_mem(raw)));
-    let Ok(Ok(raw_text)) = extracted else {
-        return ExtractOutcome::Skipped(SkipReason::Corrupted);
+    let extracted = catch_unwind(AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem_by_pages(raw)
+    }));
+    let pages = match extracted {
+        Ok(Ok(pages)) => pages,
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            if msg.contains("Decrypt") || msg.contains("password") {
+                return ExtractOutcome::Skipped(SkipReason::Encrypted);
+            }
+            return ExtractOutcome::Skipped(SkipReason::Corrupted);
+        }
+        Err(_) => return ExtractOutcome::Skipped(SkipReason::Corrupted),
     };
 
-    let mut clean_text = String::with_capacity(raw_text.len());
-    let mut page_breaks = Vec::new();
-    for (idx, page_chunk) in raw_text.split('\u{000C}').enumerate() {
+    let mut clean_text = String::new();
+    let mut page_breaks = Vec::with_capacity(pages.len());
+    for (idx, page_chunk) in pages.into_iter().enumerate() {
         let page_num = (idx + 1) as u32;
         page_breaks.push((clean_text.len() as u32, page_num));
-        clean_text.push_str(page_chunk);
+        clean_text.push_str(&page_chunk);
         clean_text.push('\n');
     }
 
@@ -258,31 +307,52 @@ mod tests {
 
     use super::*;
 
-    fn build_minimal_pdf(text: &str) -> Vec<u8> {
-        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
-        let obj1 = "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n";
-        let obj2 = "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n";
-        let obj3 = "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >> endobj\n";
-        let obj4 = "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n";
-        let obj5 = format!(
-            "5 0 obj << /Length {} >> stream\n{stream}\nendstream endobj\n",
-            stream.len()
-        );
+    fn build_minimal_multipage_pdf(pages: &[&str]) -> Vec<u8> {
+        let mut objs = Vec::new();
+        let page_count = pages.len();
+        let font_id = 3 + page_count * 2;
+
+        objs.push("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_string());
+        let kids: Vec<String> = (0..page_count)
+            .map(|i| format!("{} 0 R", 3 + i * 2))
+            .collect();
+        objs.push(format!(
+            "2 0 obj << /Type /Pages /Kids [{}] /Count {page_count} >> endobj\n",
+            kids.join(" ")
+        ));
+
+        for (i, text) in pages.iter().enumerate() {
+            let page_id = 3 + i * 2;
+            let content_id = page_id + 1;
+            objs.push(format!(
+                "{page_id} 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> /MediaBox [0 0 612 792] /Contents {content_id} 0 R >> endobj\n"
+            ));
+            let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+            objs.push(format!(
+                "{content_id} 0 obj << /Length {} >> stream\n{stream}\nendstream endobj\n",
+                stream.len()
+            ));
+        }
+
+        objs.push(format!(
+            "{font_id} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+        ));
 
         let mut pdf = Vec::new();
         pdf.extend_from_slice(b"%PDF-1.4\n");
         let mut offsets = Vec::new();
-        for obj in [obj1, obj2, obj3, obj4, obj5.as_str()] {
+        for obj in &objs {
             offsets.push(pdf.len());
             pdf.extend_from_slice(obj.as_bytes());
         }
         let xref_pos = pdf.len();
-        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        let total = objs.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
         for off in offsets {
             pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
         }
         pdf.extend_from_slice(
-            format!("trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+            format!("trailer << /Size {total} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
                 .as_bytes(),
         );
         pdf
@@ -292,7 +362,7 @@ mod tests {
     fn extracts_docx_archive_and_rejects_binary_disguised_as_txt() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // 1. Valid .docx
+        // 1. Valid .docx including XML entities, <w:tab/>, and <w:br/>
         let docx_path = dir.path().join("materi.docx");
         {
             let f = File::create(&docx_path).expect("create docx");
@@ -302,7 +372,7 @@ mod tests {
             zip.write_all(
                 br#"<?xml version="1.0" encoding="UTF-8"?>
                 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-                  <w:body><w:p><w:r><w:t>Catatan struktur data pohon biner</w:t></w:r></w:p></w:body>
+                  <w:body><w:p><w:r><w:t>Catatan &amp; struktur</w:t><w:tab/><w:t>data &lt;pohon&gt;</w:t><w:br/><w:t>biner</w:t></w:r></w:p></w:body>
                 </w:document>"#,
             )
             .expect("write xml");
@@ -310,7 +380,7 @@ mod tests {
         }
         match extract_path(&docx_path) {
             ExtractOutcome::Indexed(doc) => {
-                assert!(doc.text.contains("struktur data pohon biner"));
+                assert!(doc.text.contains("Catatan & struktur data <pohon>\nbiner"));
             }
             other => panic!("expected Indexed, got {other:?}"),
         }
@@ -328,13 +398,24 @@ mod tests {
     fn handles_valid_encrypted_corrupt_pdf_and_empty_or_unsupported_files() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // Valid minimal PDF
+        // Valid minimal multi-page PDF
         let pdf_path = dir.path().join("kuliah.pdf");
-        std::fs::write(&pdf_path, build_minimal_pdf("Termodinamika Entropi")).expect("write pdf");
+        std::fs::write(
+            &pdf_path,
+            build_minimal_multipage_pdf(&["Pendahuluan", "Termodinamika Entropi"]),
+        )
+        .expect("write pdf");
         match extract_path(&pdf_path) {
             ExtractOutcome::Indexed(doc) => {
                 assert!(doc.text.contains("Termodinamika"));
-                assert!(!doc.page_breaks.is_empty());
+                let pos = doc.text.find("Termodinamika").expect("term offset");
+                let page = doc
+                    .page_breaks
+                    .iter()
+                    .rev()
+                    .find(|(off, _)| (*off as usize) <= pos)
+                    .map(|(_, p)| *p);
+                assert_eq!(page, Some(2));
             }
             other => panic!("expected Indexed PDF, got {other:?}"),
         }
