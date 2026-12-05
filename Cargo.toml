@@ -4,6 +4,7 @@ members = [
     "crates/quarry-core",
     "crates/quarry-ingest",
     "crates/quarry-bench",
+    "crates/quarry-wasm",
 ]
 
 [workspace.package]
