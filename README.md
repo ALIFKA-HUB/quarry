@@ -45,6 +45,13 @@ quarry/
 
 ---
 
+## Running Locally on Windows
+
+- **GNU toolchain (`x86_64-pc-windows-gnu`):** Local builds produce `target/release/quarry-desktop.exe` dynamically linked against `WebView2Loader.dll`. If you copy or move `quarry-desktop.exe` to another folder (such as `Downloads`), keep `target/release/WebView2Loader.dll` in the same directory alongside it.
+- **MSVC toolchain (`x86_64-pc-windows-msvc`):** Building with the MSVC target statically links `WebView2LoaderStatic.lib` into a standalone single-file `.exe` with no sidecar DLL required.
+
+---
+
 ## License
 
 MIT
